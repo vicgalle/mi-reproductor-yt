@@ -2,6 +2,14 @@
 
 Reproductor de música para Android, iOS y macOS. Puedes escuchar tu biblioteca, buscar en YouTube o Spotify y sintonizar emisoras en directo.
 
+## Capturas de macOS
+
+![AR Player en macOS reproduciendo «Horizonte de sal» desde una biblioteca de muestra con seis pistas](.github/screenshots/macos-biblioteca.png)
+
+| Cola de reproducción | Radio en directo |
+| --- | --- |
+| [![Cola abierta con la pista actual resaltada](.github/screenshots/macos-cola.png)](.github/screenshots/macos-cola.png) | [![RNE Radio 3 sonando en directo con los resultados de la búsqueda de emisoras](.github/screenshots/macos-radio.png)](.github/screenshots/macos-radio.png) |
+
 ---
 
 ## 📲 Descargar para Android
