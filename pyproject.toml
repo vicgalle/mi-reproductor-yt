@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Descargador y reproductor local"
 requires-python = ">=3.10"
 dependencies = [
-    "flet>=1.1.0",
+    "flet>=1.1.4,<1.2",
     "flet-audio",
     "flet-video",
     "flet-permission-handler",
@@ -12,9 +12,26 @@ dependencies = [
     "yt-dlp",
     "nest-asyncio",
     "mutagen",
+    "certifi",
+    "rubicon-objc>=0.5.4,<0.7; sys_platform == 'darwin' or sys_platform == 'ios'",
 ]
 
+[tool.flet]
+product = "AR Player"
 
+[tool.flet.app]
+exclude = ["descargas", "dist", "scripts", "tests"]
+
+[tool.flet.ios]
+bundle_id = "io.github.aredondoh.arplayer"
+
+[tool.flet.ios.info]
+UIBackgroundModes = ["audio"]
+UIFileSharingEnabled = true
+LSSupportsOpeningDocumentsInPlace = true
+
+[tool.flet.macos]
+bundle_id = "io.github.aredondoh.arplayer"
 
 # Permisos necesarios para Android (Internet, Almacenamiento, Audio y Notificaciones)
 [tool.flet.android.permission]

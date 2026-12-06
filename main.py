@@ -12,23 +12,19 @@ import yt_dlp
 import threading
 import os
 import flet_audio as fta
-import flet_permission_handler as fph
-import flet_notifications as ftn  # <-- AÑADIR ARRIBA (requiere: pip install flet-notifications)
 import asyncio
+import logging
+import shutil
+import tempfile
 import urllib.parse
 import urllib.request
-import ssl
 import time
 import re
 import json
 
-try:
-    import certifi
-    os.environ["SSL_CERT_FILE"] = certifi.where()
-    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
-except Exception:
-    pass
-ssl._create_default_https_context = ssl._create_unverified_context
+import certifi
+
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 
 try:
@@ -39,13 +35,44 @@ except ImportError:
 
 from concurrent.futures import ThreadPoolExecutor
 
-def main(page: ft.Page):
-    page.title = "Descargador Paralelo"
+EXTENSIONES_AUDIO = (".m4a", ".mp3", ".webm", ".opus", ".ogg", ".wav", ".flac", ".aac", ".mp4")
+
+
+def importar_archivos(archivos, carpeta):
+    importados = repetidos = fallidos = 0
+    for archivo in archivos:
+        nombre = os.path.basename(archivo.name)
+        if not archivo.path or not nombre.lower().endswith(EXTENSIONES_AUDIO):
+            fallidos += 1
+            continue
+        destino = os.path.join(carpeta, nombre)
+        try:
+            if os.path.exists(destino):
+                repetidos += 1
+                continue
+            # Publicar sólo copias completas y conservar cualquier archivo homónimo.
+            with tempfile.NamedTemporaryFile(dir=carpeta) as copia:
+                with open(archivo.path, "rb") as origen:
+                    shutil.copyfileobj(origen, copia)
+                copia.flush()
+                os.link(copia.name, destino)
+            importados += 1
+        except FileExistsError:
+            repetidos += 1
+        except OSError:
+            fallidos += 1
+    return importados, repetidos, fallidos
+
+
+async def main(page: ft.Page):
+    page.title = "AR Player"
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
 
-    permisos = fph.PermissionHandler()
+    es_android = page.platform == ft.PagePlatform.ANDROID
+    es_ios = page.platform == ft.PagePlatform.IOS
+    es_mac = page.platform == ft.PagePlatform.MACOS
     prefs = ft.SharedPreferences()
 
 
@@ -59,13 +86,15 @@ def main(page: ft.Page):
 
     async def guardar_estado_reproduccion(pos_ms=None):
         if 0 <= indice_actual < len(canciones_locales):
-            await prefs.set("ultima_carpeta", ruta_actual)
-            await prefs.set("ultima_cancion", canciones_locales[indice_actual])
+            nombre = canciones_locales[indice_actual]
+            if not es_ios:
+                await prefs.set("ultima_carpeta", ruta_actual)
+            await prefs.set("ultima_cancion", nombre)
             if pos_ms is not None:
                 await prefs.set("ultima_posicion_ms", int(pos_ms))
 
 
-    async def manejar_accion_notificacion(e: ftn.NotificationActionEvent):
+    async def manejar_accion_notificacion(e):
         nonlocal ultimo_clic_notif
         ahora = time.monotonic()
         if ahora - ultimo_clic_notif < 0.15:
@@ -83,8 +112,14 @@ def main(page: ft.Page):
 
 
 
-    notificaciones = ftn.Notifications(on_action=manejar_accion_notificacion)
-    page.services.append(notificaciones) if hasattr(page, "services") else page.overlay.append(notificaciones)
+    if es_android:
+        import flet_notifications as ftn
+        import flet_permission_handler as fph
+
+        permisos = fph.PermissionHandler()
+        notificaciones = ftn.Notifications(on_action=manejar_accion_notificacion)
+
+    centro_multimedia = None
 
     async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo):
         nonlocal ultima_caratula_cache
@@ -160,11 +195,18 @@ def main(page: ft.Page):
         if 0 <= indice_actual < len(canciones_locales):
             nombre_archivo = canciones_locales[indice_actual]
             titulo = os.path.splitext(nombre_archivo)[0]
-            ruta_caratula = obtener_caratula(nombre_archivo)
+            ruta_caratula = obtener_caratula(nombre_archivo) if es_android else None
         elif titulo_stream_actual:
             titulo = titulo_stream_actual
             ruta_caratula = caratula_stream_actual
         else:
+            return
+
+        if centro_multimedia:
+            centro_multimedia.actualizar(
+                titulo, esta_reproduciendo, slider_progreso.value, slider_progreso.max
+            )
+        if not es_android:
             return
 
         if tarea_notif_pendiente and not tarea_notif_pendiente.done():
@@ -175,23 +217,42 @@ def main(page: ft.Page):
         )
 
     
-    page.services.append(permisos) if hasattr(page, "services") else page.overlay.append(permisos)
+    if es_ios:
+        documentos = await ft.StoragePaths().get_application_documents_directory()
+        ruta_actual = os.path.join(documentos, "Música")
+    elif es_mac:
+        soporte = await ft.StoragePaths().get_application_support_directory()
+        ruta_actual = os.path.join(soporte, "AR Player", "Música")
+    elif es_android and os.path.isdir("/storage/emulated/0"):
+        ruta_actual = "/storage/emulated/0/Download"
+    else:
+        ruta_actual = os.path.abspath("descargas")
+    if not es_android:
+        os.makedirs(ruta_actual, exist_ok=True)
 
-    raiz_storage = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath(".")
-    ruta_actual = os.path.join(raiz_storage, "Download") if os.path.exists("/storage/emulated/0") else os.path.join(raiz_storage, "descargas")
-    os.makedirs(ruta_actual, exist_ok=True)
-
-    lbl_ruta_actual = ft.Text(ruta_actual, size=12, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+    lbl_ruta_actual = ft.Text("AR Player / Música" if es_ios else ruta_actual, size=12, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
 
 
-    def establecer_carpeta(nueva_ruta):
-        nonlocal ruta_actual
-        if os.path.isdir(nueva_ruta):
+    async def establecer_carpeta(nueva_ruta):
+        nonlocal ruta_actual, indice_actual, esta_reproduciendo
+        if os.path.isdir(nueva_ruta) and os.access(nueva_ruta, os.R_OK | os.X_OK):
+            if nueva_ruta != ruta_actual and indice_actual >= 0:
+                indice_actual = -1
+                if video_player:
+                    await video_player.pause()
+                    video_player.playlist = []
+                else:
+                    await audio_player.pause()
+                esta_reproduciendo = False
+                btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                lbl_cancion_actual.value = "Ninguna canción"
+                slider_progreso.value = 0
+                lbl_tiempo.value = "00:00 / 00:00"
+                if centro_multimedia:
+                    centro_multimedia.vaciar()
             ruta_actual = nueva_ruta
             lbl_ruta_actual.value = ruta_actual
-            page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
-
-
+            await prefs.set("ultima_carpeta", nueva_ruta)
             escanear_canciones()
             status_text.value = f"Carpeta: {os.path.basename(ruta_actual)}"
         else:
@@ -201,19 +262,28 @@ def main(page: ft.Page):
 
 
     async def abrir_selector_carpeta(e=None):
-        try:
-            await permisos.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
-            await permisos.request(fph.Permission.AUDIO)
-            await permisos.request(fph.Permission.STORAGE)
-        except Exception:
-            pass
+        if es_ios:
+            archivos = await file_picker.pick_files(
+                dialog_title="Importar música",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=[ext[1:] for ext in EXTENSIONES_AUDIO],
+                allow_multiple=True,
+            )
+            if archivos:
+                nuevos, repetidos, fallidos = await asyncio.to_thread(importar_archivos, archivos, ruta_actual)
+                escanear_canciones()
+                page.show_dialog(ft.SnackBar(ft.Text(
+                    f"Importados: {nuevos} · Ya en la biblioteca: {repetidos} · Fallidos: {fallidos}"
+                )))
+            return
+        if es_android:
+            await solicitar_permisos_almacenamiento()
         ruta_elegida = await file_picker.get_directory_path(dialog_title="Selecciona carpeta de música")
         if ruta_elegida:
-            establecer_carpeta(ruta_elegida)
+            await establecer_carpeta(ruta_elegida)
 
 
     file_picker = ft.FilePicker()
-    page.services.append(file_picker) if hasattr(page, "services") else page.overlay.append(file_picker)
 
 
 
@@ -237,6 +307,7 @@ def main(page: ft.Page):
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
         nonlocal ultimo_guardado_pos
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
+        pos_ms = max(0, pos_ms)
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -251,6 +322,7 @@ def main(page: ft.Page):
     async def on_duration_changed(e: fta.AudioDurationChangeEvent):
         dur_ms = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
         if dur_ms > 0:
+            slider_progreso.value = min(slider_progreso.value, dur_ms)
             slider_progreso.max = dur_ms
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
             if not app_en_segundo_plano:
@@ -311,14 +383,12 @@ def main(page: ft.Page):
     )
 
 
-    page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
 
     videos_yt_actuales = []
     indice_video_yt = -1
     reproduccion_lock = asyncio.Lock()
     token_reproduccion = 0
     modo_video_yt = False
-    playlist_local_cargada = False
 
     async def reproducir_indice(indice):
         nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual
@@ -356,24 +426,16 @@ def main(page: ft.Page):
             if mi_token != token_reproduccion:
                 return
 
-            nonlocal playlist_local_cargada
             cambiando_pista = True
             ignorar_estados_hasta = time.monotonic() + 1.2
-            ruta_completa = os.path.join(ruta_actual, nombre) if os.path.exists("/storage/emulated/0") else f"/{nombre}"
+            ruta_completa = os.path.join(ruta_actual, nombre)
 
             try:
                 if video_player:
                     configurar_modo_visual_video(False)
-                    if not playlist_local_cargada:
-                        video_player.playlist = [
-                            ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
-                            for f in canciones_locales
-                        ]
-                        playlist_local_cargada = True
-                        video_player.update()
-                        await asyncio.sleep(0.1)
-
-                    await video_player.jump_to(indice_actual)
+                    video_player.playlist = [ftv.VideoMedia(resource=ruta_completa)]
+                    video_player.update()
+                    await video_player.jump_to(0)
                     await video_player.play()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE
@@ -413,6 +475,7 @@ def main(page: ft.Page):
             if esta_reproduciendo:
                 await video_player.pause()
                 esta_reproduciendo = False
+                await guardar_estado_reproduccion(slider_progreso.value)
             else:
                 await video_player.play()
                 esta_reproduciendo = True
@@ -424,7 +487,7 @@ def main(page: ft.Page):
             if esta_reproduciendo:
                 await audio_player.pause()
             else:
-                await audio_player.play()
+                await audio_player.resume()
 
     async def siguiente_cancion(e):
         nonlocal indice_video_yt
@@ -470,6 +533,8 @@ def main(page: ft.Page):
             await video_player.seek(destino)
         else:
             await audio_player.seek(destino)
+        if centro_multimedia:
+            await actualizar_notificacion_bloqueo()
 
 
 
@@ -516,8 +581,7 @@ def main(page: ft.Page):
                 endpoint = "/api/search?q=" + q
                 url_api = "https://" + host + endpoint
                 req = urllib.request.Request(url_api, headers={"User-Agent": "DescargadorParalelo/1.0"})
-                ctx = ssl._create_unverified_context()
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 if isinstance(datos, list) and datos:
                     for item in datos:
@@ -621,7 +685,7 @@ def main(page: ft.Page):
                         datos_img = tag.data
                         break
                 if not datos_img and "covr" in audio.tags:
-                    datos_img = bytes(audio.tags["covr"])
+                    datos_img = bytes(audio.tags["covr"][0])
             if datos_img:
                 os.makedirs(carpeta_caratulas, exist_ok=True)
                 ruta_guardada = os.path.join(carpeta_caratulas, base + ".jpg")
@@ -641,11 +705,11 @@ def main(page: ft.Page):
 
     def escanear_canciones(e=None):
         nonlocal canciones_locales, indice_actual
-        exts = (".m4a", ".mp3", ".webm", ".opus", ".ogg", ".wav", ".flac", ".aac")
+        anterior = canciones_locales[indice_actual] if 0 <= indice_actual < len(canciones_locales) else None
         try:
             archivos = [
                 f for f in os.listdir(ruta_actual)
-                if os.path.isfile(os.path.join(ruta_actual, f)) and f.lower().endswith(exts)
+                if os.path.isfile(os.path.join(ruta_actual, f)) and f.lower().endswith(EXTENSIONES_AUDIO)
             ]
             archivos.sort(key=lambda x: os.path.getmtime(os.path.join(ruta_actual, x)), reverse=True)
             canciones_locales = archivos
@@ -653,22 +717,13 @@ def main(page: ft.Page):
             canciones_locales = []
             lista_canciones_ui.controls.clear()
             lista_canciones_ui.controls.append(
-                ft.Text(f"Sin permiso para leer carpeta. Pulsa 'Elegir carpeta' o activa Audio en Ajustes. ({err})", color=ft.Colors.RED_300, size=12)
+                ft.Text(f"No se pudo leer la carpeta de música. ({err})", color=ft.Colors.RED_300, size=12)
             )
             page.update()
             return
 
         
-        nonlocal playlist_local_cargada
-        playlist_local_cargada = False
-        if indice_actual >= len(canciones_locales):
-            indice_actual = -1
-        if video_player and canciones_locales and not modo_video_yt:
-            video_player.playlist = [
-                ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
-                for f in canciones_locales
-            ]
-            playlist_local_cargada = True
+        indice_actual = canciones_locales.index(anterior) if anterior in canciones_locales else -1
         actualizar_lista_ui()
 
 
@@ -773,7 +828,6 @@ def main(page: ft.Page):
     def _descargar_bytes_url(url_img):
         if not url_img:
             return None
-        ctx = ssl._create_unverified_context()
         url_limpia = url_img.split("?")[0]
         candidatas = []
         if "i.ytimg.com" in url_limpia:
@@ -785,7 +839,7 @@ def main(page: ft.Page):
         for u in dict.fromkeys(candidatas):
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     data = resp.read()
                     if data and len(data) > 500:
                         return data
@@ -835,9 +889,7 @@ def main(page: ft.Page):
     def _buscar_caratula_itunes(termino):
         try:
             q = urllib.parse.quote(termino)
-            dominio = "://apple.com"
-            ruta = "/search?term=" + q + "&media=music&limit=1"
-            url_api = "https" + "://" + dominio + ruta
+            url_api = f"https://itunes.apple.com/search?term={q}&media=music&limit=1"
             data = _descargar_bytes_url(url_api)
             if not data:
                 return None
@@ -891,9 +943,7 @@ def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
-                "nocheckcertificate": True,
                 "socket_timeout": 10,
-                "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
             }
             yt_img_base = "https://i.ytimg.com/vi/"
             encontradas = 0
@@ -958,7 +1008,8 @@ def main(page: ft.Page):
 
         descarga_en_curso = True
         try:
-            os.makedirs(ruta_actual, exist_ok=True)
+            destino_descarga = ruta_actual
+            os.makedirs(destino_descarga, exist_ok=True)
 
             def _prep_ui():
                 btn_descargar.disabled = True
@@ -974,7 +1025,6 @@ def main(page: ft.Page):
                 'quiet': True,
                 'ignoreerrors': True,
                 'no_warnings': True,
-                'nocheckcertificate': True,
             }
 
             urls_videos = []
@@ -996,8 +1046,8 @@ def main(page: ft.Page):
                     elif info:
                         urls_videos = [(url, info.get('title') or "Vídeo")]
             except Exception as e:
-                def _err_lista():
-                    status_text.value = f"Error al leer lista: {str(e)[:65]}"
+                def _err_lista(mensaje=str(e)):
+                    status_text.value = f"Error al leer lista: {mensaje[:65]}"
                     btn_descargar.disabled = False
                     progress_bar.visible = False
                 ui_sync(_err_lista)
@@ -1024,14 +1074,13 @@ def main(page: ft.Page):
             def descargar_una(item):
                 nonlocal completadas, exitosas, fallidas
                 video_url, titulo_previo = item
-                carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
-                os.makedirs(carpeta_caratulas, exist_ok=True)
+                carpeta_caratulas = os.path.join(destino_descarga, ".caratulas")
 
                 ydl_opts = {
-                    'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                    'format': 'bestaudio[ext=m4a]/bestaudio/best[ext=mp4][acodec!=none]',
                     'noplaylist': True,
                     'outtmpl': {
-                        'default': f'{ruta_actual}/%(title)s.m4a',
+                        'default': f'{destino_descarga}/%(title)s.%(ext)s',
                         'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
                     },
                     'writethumbnail': True,
@@ -1039,12 +1088,12 @@ def main(page: ft.Page):
                     'abort_on_error': False,
                     'quiet': True,
                     'no_warnings': True,
-                    'nocheckcertificate': True,
                     'retries': 3,
                     'fragment_retries': 3,
                 }
 
                 try:
+                    os.makedirs(carpeta_caratulas, exist_ok=True)
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info_video = ydl.extract_info(video_url, download=True)
                         if not info_video:
@@ -1063,7 +1112,7 @@ def main(page: ft.Page):
                             pass
                         with ui_lock:
                             exitosas += 1
-                        log(f"✔ Descarga finalizada (.m4a): {titulo_real}")
+                        log(f"✔ Descarga finalizada: {titulo_real}")
                 except BaseException as e:
                     with ui_lock:
                         fallidas += 1
@@ -1091,6 +1140,12 @@ def main(page: ft.Page):
                 status_text.value = f"¡Finalizado! ✔ {exitosas} descargadas | ✖ {fallidas} fallidas"
                 btn_descargar.disabled = False
             ui_sync(_fin_total)
+        except OSError as err:
+            def _error_destino(mensaje=str(err)):
+                status_text.value = f"No se pudo escribir en la biblioteca: {mensaje}"
+                btn_descargar.disabled = False
+                progress_bar.visible = False
+            ui_sync(_error_destino)
         finally:
             descarga_en_curso = False
 
@@ -1121,7 +1176,7 @@ def main(page: ft.Page):
         expand=True,
         content=ft.Column([
             ft.Row([
-                ft.Button("Elegir carpeta", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: page.run_task(abrir_selector_carpeta)),
+                ft.Button("Importar música" if es_ios else "Elegir carpeta", icon=ft.Icons.FOLDER_OPEN, on_click=abrir_selector_carpeta),
                 btn_caratulas,
                 btn_lyrics,
                 ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=escanear_canciones),
@@ -1138,7 +1193,7 @@ def main(page: ft.Page):
         expand=True,
         content=ft.Column([
             ft.Row([url_input]),
-            ft.Row([btn_descargar, status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ft.Row([btn_descargar, status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
             progress_bar,
             ft.Divider(height=1),
             log_column
@@ -1157,6 +1212,7 @@ def main(page: ft.Page):
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
+        pos_ms = max(0, pos_ms)
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -1173,15 +1229,18 @@ def main(page: ft.Page):
     async def on_video_duration_change(e):
         dur_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         if dur_ms > 0:
+            slider_progreso.value = min(slider_progreso.value, dur_ms)
             slider_progreso.max = dur_ms
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
+            if centro_multimedia:
+                await actualizar_notificacion_bloqueo()
             if not app_en_segundo_plano:
                 page.update()
 
     async def on_video_complete(e):
         nonlocal esta_reproduciendo, ignorar_estados_hasta
         ahora = time.monotonic()
-        if cambiando_pista or ahora < ignorar_estados_hasta:
+        if not e.data or cambiando_pista or ahora < ignorar_estados_hasta:
             return
         ignorar_estados_hasta = ahora + 1.5  # Evita doble salto o bucle
         esta_reproduciendo = False
@@ -1192,7 +1251,8 @@ def main(page: ft.Page):
         playlist=[],
         playlist_mode=ftv.PlaylistMode.NONE,  # <-- EVITA EL LOOP NATIVO
         aspect_ratio=16 / 9,
-        autoplay=True,
+        autoplay=False,
+        pause_upon_entering_background_mode=False,
         expand=True,
         fill_color=ft.Colors.BLACK,
         on_position_change=on_video_position_change,
@@ -1249,7 +1309,7 @@ def main(page: ft.Page):
             box_video_surface.opacity = 0
 
     async def cerrar_reproductor_video(e=None):
-        nonlocal esta_reproduciendo
+        nonlocal esta_reproduciendo, titulo_stream_actual
         if video_player and modo_video_yt:
             try:
                 await video_player.pause()
@@ -1257,7 +1317,11 @@ def main(page: ft.Page):
             except Exception:
                 pass
             esta_reproduciendo = False
+            titulo_stream_actual = None
+            if centro_multimedia:
+                centro_multimedia.vaciar()
             btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            lbl_cancion_actual.value = "Ninguna canción"
         configurar_modo_visual_video(False)
         page.update()
 
@@ -1277,28 +1341,26 @@ def main(page: ft.Page):
         def extraer_stream():
             fmt = (
                 "best[ext=mp4][vcodec!=none][acodec!=none]/"
-                "best[vcodec!=none][acodec!=none]/"
-                "best"
+                "best/bestvideo[height<=1080][ext=mp4][protocol=https]+bestaudio[ext=m4a][protocol=https]/"
+                "bestvideo[protocol=https]+bestaudio[protocol=https]"
             ) if video_player else "bestaudio[ext=m4a]/bestaudio/best"
             opts = {
                 "format": fmt,
                 "quiet": True,
                 "no_warnings": True,
-                "nocheckcertificate": True,
-                "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
             }
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(video_url, download=False)
                 url_directa = info.get("url")
                 headers = info.get("http_headers") or {}
-                if not url_directa and info.get("formats"):
-                    validos = [
-                        f for f in info["formats"]
-                        if f.get("url") and f.get("vcodec") != "none" and f.get("acodec") != "none"
-                    ] or [f for f in info["formats"] if f.get("url")]
-                    if validos:
-                        url_directa = validos[-1]["url"]
-                        headers = validos[-1].get("http_headers") or headers
+                if not url_directa and info.get("requested_formats"):
+                    # mpv reproduce las dos pistas sincronizadas sin invocar FFmpeg.
+                    pistas = [f["url"] for f in info["requested_formats"]]
+                    if not all(urllib.parse.urlsplit(u).scheme == "https" for u in pistas):
+                        raise ValueError("Se esperaba una pista HTTPS")
+                    recursos = [f"%{len(u.encode('utf-8'))}%{u}" for u in pistas]
+                    url_directa = "edl://!no_clip;" + ";!new_stream;!no_clip;".join(recursos)
+                    headers = info["requested_formats"][0].get("http_headers") or headers
                 return url_directa, info.get("title", titulo), headers
 
         try:
@@ -1313,8 +1375,6 @@ def main(page: ft.Page):
             lbl_video_mini.value = titulo_real
 
             if video_player:
-                nonlocal playlist_local_cargada
-                playlist_local_cargada = False
                 try:
                     await audio_player.pause()
                 except Exception:
@@ -1346,12 +1406,6 @@ def main(page: ft.Page):
         nonlocal app_en_segundo_plano
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
-            if video_player and esta_reproduciendo:
-                await asyncio.sleep(0.2)
-                try:
-                    await video_player.play()
-                except Exception:
-                    pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
@@ -1375,7 +1429,7 @@ def main(page: ft.Page):
         def tarea_busqueda():
             nonlocal videos_yt_actuales, indice_video_yt
             yt_watch_base = "https://www.youtube.com/watch?v="
-            yt_playlist_base = "https://youtube.com"
+            yt_playlist_base = "https://www.youtube.com/playlist?list="
             yt_img_base = "https://i.ytimg.com/vi/"
 
             ydl_search_opts = {
@@ -1383,7 +1437,6 @@ def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
-                "nocheckcertificate": True,
                 "socket_timeout": 10,
             }
 
@@ -1392,7 +1445,7 @@ def main(page: ft.Page):
 
             try:
                 query_encoded = urllib.parse.quote(query)
-                url_listas = f"https://youtube.com{query_encoded}&sp=EgIQAw%3D%3D"
+                url_listas = f"https://www.youtube.com/results?search_query={query_encoded}&sp=EgIQAw%3D%3D"
                 with yt_dlp.YoutubeDL({**ydl_search_opts, "playlistend": 8}) as ydl_pl:
                     res_pl = ydl_pl.extract_info(url_listas, download=False)
                     entries_listas = [e for e in ((res_pl or {}).get("entries") or []) if e]
@@ -1404,8 +1457,8 @@ def main(page: ft.Page):
                     res = ydl.extract_info(f"ytsearch25:{query}", download=False)
                     entries_videos = [e for e in ((res or {}).get("entries") or []) if e]
             except Exception as err:
-                def _err_busq():
-                    status_busqueda.value = f"Error de búsqueda: {str(err)[:65]}"
+                def _err_busq(mensaje=str(err)):
+                    status_busqueda.value = f"Error de búsqueda: {mensaje[:65]}"
                 ui_sync(_err_busq)
                 return
 
@@ -1511,7 +1564,7 @@ def main(page: ft.Page):
                             ),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
-                                tooltip="Descargar audio (.m4a)",
+                                tooltip="Descargar audio",
                                 on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, 1),
                             ),
                         )
@@ -1602,10 +1655,7 @@ def main(page: ft.Page):
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
-            try:
-                lista_lyrics_ui.scroll_to(key=f"lyr_{nuevo_idx}", duration=250)
-            except Exception:
-                pass
+            page.run_task(lista_lyrics_ui.scroll_to, scroll_key=f"lyr_{nuevo_idx}", duration=250)
 
     def cargar_lyrics_cancion_actual(titulo_custom=None):
         nonlocal lineas_lrc_actuales, indice_linea_lrc
@@ -1624,7 +1674,7 @@ def main(page: ft.Page):
                 if lineas_lrc_actuales:
                     for i, (_, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=f"lyr_{i}", size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Text(texto, key=ft.ScrollKey(f"lyr_{i}"), size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
                         )
                 else:
                     for linea in contenido.splitlines():
@@ -1662,7 +1712,7 @@ def main(page: ft.Page):
                     lineas_lrc_actuales = parsear_lrc(contenido)
                     for i, (_, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=f"lyr_{i}", size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Text(texto, key=ft.ScrollKey(f"lyr_{i}"), size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
                         )
                 else:
                     for linea in contenido.splitlines():
@@ -1722,41 +1772,53 @@ def main(page: ft.Page):
         ], spacing=0)
     )
 
-    async def inicializar_app():
+    async def solicitar_permisos_almacenamiento():
         try:
             await permisos.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
             await permisos.request(fph.Permission.AUDIO)
             await permisos.request(fph.Permission.STORAGE)
-            await permisos.request(fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS)
-            await notificaciones.request_permissions()
         except Exception:
             pass
 
-        # carpeta_guardada = await prefs.get("ultima_carpeta")
-        # if carpeta_guardada and os.path.isdir(carpeta_guardada):
-            # establecer_carpeta(carpeta_guardada)
-            # # return # ESTO ES PARA PROBAR EN WINDOWS 
+    async def accion_multimedia(accion):
+        if accion == "next":
+            await siguiente_cancion(None)
+        elif accion == "prev":
+            await anterior_cancion(None)
+        elif (accion == "play_pause" or (accion == "play" and not esta_reproduciendo)
+              or (accion == "pause" and esta_reproduciendo)):
+            await toggle_play_pause(None)
 
-        # carpeta_music = os.path.join(raiz_storage, "Music")
-        # try:
-            # if os.path.isdir(carpeta_music) and os.listdir(carpeta_music):
-                # establecer_carpeta(carpeta_music)
-                # # return # ESTO ES PARA PROBAR EN WINDOWS
-        # except Exception:
-            # pass
-        # escanear_canciones()
-        
-        carpeta_guardada = await prefs.get("ultima_carpeta")
-        carpeta_music = os.path.join(raiz_storage, "Music")
+    async def inicializar_app():
+        nonlocal centro_multimedia
+        if es_android:
+            await solicitar_permisos_almacenamiento()
+            try:
+                await permisos.request(fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS)
+                await notificaciones.request_permissions()
+            except Exception:
+                pass
+        elif es_mac or (es_ios and os.getenv("FLET_PLATFORM") == "ios"):
+            try:
+                from apple_media import CentroMultimedia
+                centro_multimedia = CentroMultimedia(
+                    lambda accion: page.run_task(accion_multimedia, accion), es_mac
+                )
+                page.on_close = lambda _: centro_multimedia.cerrar()
+            except (ImportError, OSError, ValueError) as err:
+                logging.warning("No se pudieron iniciar los controles del sistema: %s", err)
 
-        if carpeta_guardada and os.path.isdir(carpeta_guardada):
-            establecer_carpeta(carpeta_guardada)
-        elif os.path.isdir(carpeta_music) and os.listdir(carpeta_music):
-            establecer_carpeta(carpeta_music)
+        # En iOS la ruta del contenedor puede cambiar tras actualizar la app.
+        carpeta_guardada = None if es_ios else await prefs.get("ultima_carpeta")
+        carpeta_music = "/storage/emulated/0/Music"
+        if (carpeta_guardada and os.path.isdir(carpeta_guardada)
+                and os.access(carpeta_guardada, os.R_OK | os.X_OK)):
+            await establecer_carpeta(carpeta_guardada)
+        elif es_android and os.path.isdir(carpeta_music) and os.access(carpeta_music, os.R_OK) and os.listdir(carpeta_music):
+            await establecer_carpeta(carpeta_music)
         else:
             escanear_canciones()
 
-        
         # Restaurar última canción y posición guardada
         ultima_cancion = await prefs.get("ultima_cancion")
         ultima_pos = await prefs.get("ultima_posicion_ms")
@@ -1784,13 +1846,8 @@ def main(page: ft.Page):
     )
 
 
-    page.run_task(inicializar_app)
+    await inicializar_app()
 
 
-
-raiz_assets = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath("descargas")
-os.makedirs(raiz_assets, exist_ok=True)
-ft.run(main, assets_dir=raiz_assets)
-
-
-
+if __name__ == "__main__":
+    ft.run(main)

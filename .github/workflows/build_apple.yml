@@ -1,0 +1,36 @@
+name: Compilar AR Player para Apple
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Plataforma
+        type: choice
+        required: true
+        options:
+          - macos
+          - ipa
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Instalar Flet
+        run: python -m pip install 'flet[cli]==1.1.4'
+      - name: Compilar
+        env:
+          PLATAFORMA: ${{ inputs.target }}
+        run: flet build "$PLATAFORMA" --yes
+      - name: Conservar permisos y enlaces del paquete Apple
+        env:
+          PLATAFORMA: ${{ inputs.target }}
+        run: ditto -c -k --sequesterRsrc "build/$PLATAFORMA" AR-Player.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AR-Player-${{ inputs.target }}
+          path: AR-Player.zip
