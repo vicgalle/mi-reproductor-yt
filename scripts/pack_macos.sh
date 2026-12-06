@@ -11,7 +11,7 @@ config="$proyecto/pyproject.toml"
 version=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$config")
 bundle=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["tool"]["flet"]["macos"]["bundle_id"])' "$config")
 flet pack "$proyecto/main.py" --name "AR Player" --product-name "AR Player" \
-    --product-version "$version" --bundle-id "$bundle" --yes -- --copy-metadata rubicon-objc
+    --product-version "$version" --bundle-id "$bundle" --add-data "$proyecto/assets:assets" --yes -- --copy-metadata rubicon-objc
 
 app="dist/AR Player.app"
 # Flet aplica la versión al cliente interior. Finder lee la del lanzador.

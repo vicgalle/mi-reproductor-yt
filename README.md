@@ -1,21 +1,38 @@
 # 🎵 AR Player
 
-> Reproductor de música para Android, iOS y macOS con búsqueda en YouTube, descarga de listas y reproducción local.
+Reproductor de música para Android, iOS y macOS. Puedes escuchar tu biblioteca, buscar en YouTube o Spotify y sintonizar emisoras en directo.
 
 ---
 
 ## 📲 Descargar para Android
-Obtén la última versión estable:
+El APK de la versión 1.0.0 corresponde al proyecto original. Para instalar esa versión, descarga el archivo de la publicación. [Descargar ARPlayerV1.apk](https://github.com/aRedondoH/mi-reproductor-yt/releases/download/v1.0.0/ARPlayerV1.apk)
 
-[![Descargar APK](https://shields.io)](https://github.com/aRedondoH/mi-reproductor-yt/releases/tag/v1.0.0)
+Para probar los cambios de este fork en Android, abre una ejecución de **Actions → Compilar APK Android** y descarga el artefacto `app-android-apk`.
 
 ### Cómo instalarla
-1. Pulsa el botón verde **Descargar APK** (la descarga empezará al instante).
-2. Abre el archivo `mi-reproductor-yt.apk` desde tus notificaciones o desde tu gestor de archivos.
+
+1. Si descargaste el artefacto de Actions, descomprime el ZIP.
+2. Abre el archivo `.apk` desde tus notificaciones o desde tu gestor de archivos.
 3. Si Android muestra un aviso de seguridad, pulsa **Configuración** y activa **Permitir desde esta fuente**.
 4. Toca **Instalar** y listo.
 
 ---
+
+## Biblioteca, cola y radio
+
+- Pulsa el icono de cola junto a los controles de reproducción para ver las pistas y saltar a una de ellas. Puedes activar el orden aleatorio o alternar entre repetir toda la lista, repetir una pista y desactivar la repetición.
+- En **Radio** aparecen emisoras españolas. Escribe el nombre de una emisora para buscar también en otros países. Pulsa una emisora para escucharla en directo. [Directorio Radio Browser](https://www.radio-browser.info/)
+- Pulsa **Identificar canción** para leer el título que emite la estación. Si falta, AR Player envía unos segundos de la propia emisión a AudD. Puedes configurar tu token con el botón de la llave. Una vez identificada la canción, puedes buscarla en YouTube. [AudD](https://audd.io/)
+
+## Conectar Spotify
+
+1. Crea una aplicación con acceso a **Web API**. En sus ajustes, registra exactamente `http://127.0.0.1:43821/callback` como **Redirect URI** y copia el **Client ID**. [Panel de Spotify for Developers](https://developer.spotify.com/dashboard)
+2. En la pestaña **Spotify** de AR Player, pega el Client ID y pulsa **Conectar con Spotify**. Autoriza la lectura de tus listas en el navegador. Si el navegador no vuelve a la app, copia la dirección de retorno completa, pégala en el campo que aparece en AR Player y pulsa Intro.
+3. Selecciona una lista para reproducirla, o usa el selector de la pestaña **Buscar** para encontrar canciones y listas en Spotify. AR Player consulta los títulos y artistas en Spotify y busca coincidencias de audio en YouTube para reproducirlas o descargarlas. La grabación puede variar. El botón de enlace abre el original en Spotify.
+
+La conexión usa OAuth con PKCE y se renueva mediante el almacén seguro del sistema cuando está disponible. **Desconectar** cierra la sesión en este dispositivo. [Autorización PKCE de Spotify](https://developer.spotify.com/documentation/web-api/tutorials/code-pkce-flow)
+
+En modo de desarrollo, Spotify exige Premium al propietario de la aplicación y permite añadir usuarios desde **Users Management**. La API da acceso al contenido de las listas que posees o en las que colaboras. [Modo de desarrollo](https://developer.spotify.com/documentation/web-api/concepts/quota-modes) · [Acceso al contenido de listas](https://developer.spotify.com/documentation/web-api/reference/get-playlists-items)
 
 ## macOS
 
@@ -30,7 +47,7 @@ uv pip install -r pyproject.toml 'flet[cli,desktop]==1.1.4'
 python main.py
 ```
 
-La prueba local abre el reproductor de macOS y comprueba la restauración de la pista, la pausa, los saltos y el avance automático con dos archivos de audio temporales.
+Las pruebas abren el reproductor de macOS, restauran una pista, comprueban los controles y la cola, y reproducen una emisora servida en el propio Mac. También prueban el retorno local de OAuth y la renovación de Spotify con respuestas simuladas.
 
 ```sh
 python -m unittest discover -s tests
@@ -52,6 +69,8 @@ open "build/macos/AR Player.app"
 ```
 
 ## iPhone y iPad
+
+La integración se ha probado en macOS. La ejecución en iPhone y iPad queda pendiente de validación.
 
 En **Mi Música**, pulsa **Importar música** para copiar archivos de audio a la biblioteca. También puedes añadir archivos desde **Archivos → En mi iPhone/iPad → AR Player → Música** y pulsar **Actualizar**. Las descargas se guardan en esa misma carpeta.
 
@@ -90,4 +109,4 @@ También puedes generar la app de Mac o el archivo de Xcode para iOS desde **Act
 
 ## 📄 Licencia
 
-Este proyecto está bajo la licencia MIT. Consulta el archivo `LICENSE` para más detalles.
+El proyecto original indica la licencia MIT en su [README de la versión estable](https://github.com/aRedondoH/mi-reproductor-yt/blob/versionEstable/README.md).

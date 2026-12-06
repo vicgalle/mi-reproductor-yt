@@ -9,6 +9,8 @@ dependencies = [
     "flet-video",
     "flet-permission-handler",
     "flet-notifications",
+    "flet-secure-storage",
+    "httpx",
     "yt-dlp",
     "nest-asyncio",
     "mutagen",
