@@ -7,7 +7,7 @@
 
 Reproductor de música para Android, iOS y macOS. Puedes escuchar tu biblioteca, buscar en YouTube o Spotify y sintonizar emisoras en directo.
 
-Para instalar el IPA en un iPhone o iPad, primero debes [firmarlo con tu certificado y perfil de aprovisionamiento](#iphone-y-ipad).
+En iPhone y iPad puedes probar el IPA con [AltStore Classic o LiveContainer](#sideloading-con-altstore-classic-o-livecontainer) o [compilar y firmar la app en tu Mac](#compilar-y-firmar-en-mac).
 
 ## Novedades en macOS e iOS
 
@@ -71,7 +71,7 @@ Abre la ejecución y descarga el paquete que necesites en **Artifacts**. Descomp
 | Paquete | Contenido |
 | --- | --- |
 | `AR-Player-macos` | Un ZIP con la aplicación `.app` para Mac, sin notarización de Apple. |
-| `AR-Player-ios-sin-firma` | Un `.ipa` para iPhone y iPad. Hay que firmarlo antes de instalarlo. |
+| `AR-Player-ios-sin-firma` | Un `.ipa` para iPhone y iPad que puedes importar en [AltStore Classic o LiveContainer](#sideloading-con-altstore-classic-o-livecontainer). |
 | `AR-Player-xcarchive` | Un ZIP con el archivo de Xcode para exportar la app de iOS con tu certificado y perfil. |
 
 ## macOS
@@ -110,11 +110,30 @@ open "build/macos/AR Player.app"
 
 ## iPhone y iPad
 
-Se ha comprobado la compilación del archivo de Xcode sin firma. La ejecución en iPhone y iPad queda pendiente de validación.
+### Sideloading con AltStore Classic o LiveContainer
+
+Descarga el archivo `.ipa` de la [última versión](https://github.com/vicgalle/mi-reproductor-yt/releases/latest) y guárdalo en **Archivos**. El IPA se publica sin firma. Puedes probar una de estas dos opciones sin compilar la app en Xcode.
+
+**AltStore Classic** instala AR Player como una app independiente.
+
+1. Configura AltStore Classic con AltServer siguiendo la guía para [macOS](https://faq.altstore.io/altstore-classic/how-to-install-altstore-macos) o [Windows](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows).
+2. Con AltServer abierto y accesible por Wi-Fi o USB, abre **My Apps** en AltStore Classic, pulsa **+** y selecciona el IPA. AltStore lo firma con tu cuenta de Apple y lo instala.
+3. Con una cuenta gratuita, la firma dura siete días. Puedes renovarla desde [My Apps → Refresh All](https://faq.altstore.io/altstore-classic/your-altstore) antes de que caduque.
+
+**LiveContainer** permite abrir AR Player dentro del propio contenedor.
+
+1. Instala la [versión oficial de LiveContainer](https://livecontainer.github.io/docs/installation/standalone) con AltStore Classic o SideStore. Sigue la guía para importar el certificado y comprobar el modo **JIT-Less**.
+2. En LiveContainer, pulsa **+**, selecciona el IPA desde **Archivos** y elige **AR Player** para abrirlo. Si falla el selector al importar música, prueba [Fix File Picker](https://github.com/LiveContainer/LiveContainer#fix-file-picker--local-notification) en los ajustes de AR Player dentro de LiveContainer.
+
+> Se ha verificado el contenido del IPA. La instalación y la reproducción en un dispositivo real con estos métodos siguen pendientes de prueba.
+
+### Importar música
 
 En **Mi Música**, pulsa **Importar música** para copiar archivos de audio a la biblioteca. También puedes añadir archivos desde **Archivos → En mi iPhone/iPad → AR Player → Música** y pulsar **Actualizar**. Las descargas se guardan en la subcarpeta activa. Si importas un archivo con un nombre que ya existe, se conserva la copia anterior.
 
-Para compilar para un dispositivo, usa el entorno anterior en un Mac con Xcode y CocoaPods. El comando siguiente genera el archivo de Xcode `build/ipa/ar-player.xcarchive` sin firma.
+### Compilar y firmar en Mac
+
+Usa el entorno anterior en un Mac con Xcode y CocoaPods. El comando siguiente genera el archivo de Xcode `build/ipa/ar-player.xcarchive` sin firma.
 
 ```sh
 flet build ipa --yes
