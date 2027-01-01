@@ -1,6 +1,13 @@
 # 🎵 AR Player
 
+[![Descargar IPA v1.1.0 sin firma](https://img.shields.io/badge/Descargar_IPA-v1.1.0_sin_firma-0969da?logo=apple&logoColor=white)](https://github.com/vicgalle/mi-reproductor-yt/releases/download/v1.1.0/AR-Player-1.1.0-ios-sin-firma.ipa)
+[![Última versión](https://img.shields.io/github/v/release/vicgalle/mi-reproductor-yt?label=Release&logo=github&logoColor=white)](https://github.com/vicgalle/mi-reproductor-yt/releases/latest)
+[![Compilación de macOS e iOS](https://img.shields.io/github/actions/workflow/status/vicgalle/mi-reproductor-yt/build_apple.yml?branch=main&label=macOS%20%2B%20iOS&logo=apple&logoColor=white)](https://github.com/vicgalle/mi-reproductor-yt/actions/workflows/build_apple.yml)
+[![Compilación de Android](https://img.shields.io/github/actions/workflow/status/vicgalle/mi-reproductor-yt/build_apk.yml?branch=main&label=Android&logo=android&logoColor=white)](https://github.com/vicgalle/mi-reproductor-yt/actions/workflows/build_apk.yml)
+
 Reproductor de música para Android, iOS y macOS. Puedes escuchar tu biblioteca, buscar en YouTube o Spotify y sintonizar emisoras en directo.
+
+Para instalar el IPA en un iPhone o iPad, primero debes [firmarlo con tu certificado y perfil de aprovisionamiento](#iphone-y-ipad).
 
 ## Novedades en macOS e iOS
 
