@@ -1,6 +1,13 @@
 name: Compilar AR Player para Apple
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - 'assets/**'
+      - 'pyproject.toml'
+      - '.github/workflows/build_apple.yml'
   workflow_dispatch:
     inputs:
       target:
@@ -8,11 +15,20 @@ on:
         type: choice
         required: true
         options:
+          - ambas
           - macos
           - ipa
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: ${{ matrix.target == 'macos' && 'macOS' || 'iOS sin firma' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.target == 'macos' && '["macos"]' || inputs.target == 'ipa' && '["ipa"]' || '["macos","ipa"]') }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -24,13 +40,31 @@ jobs:
         run: python -m pip install 'flet[cli]==1.1.4'
       - name: Compilar
         env:
-          PLATAFORMA: ${{ inputs.target }}
+          PLATAFORMA: ${{ matrix.target }}
         run: flet build "$PLATAFORMA" --yes
-      - name: Conservar permisos y enlaces del paquete Apple
-        env:
-          PLATAFORMA: ${{ inputs.target }}
-        run: ditto -c -k --sequesterRsrc "build/$PLATAFORMA" AR-Player.zip
+      - name: Empaquetar la app de macOS
+        if: matrix.target == 'macos'
+        run: |
+          test -d build/macos/*.app
+          ditto -c -k --sequesterRsrc --keepParent build/macos/*.app AR-Player-macos.zip
+      - name: Empaquetar la app de iOS sin firma y conservar el archivo de Xcode
+        if: matrix.target == 'ipa'
+        run: |
+          test -d build/ipa/*.xcarchive/Products/Applications/*.app
+          ditto build/ipa/*.xcarchive/Products/Applications "$RUNNER_TEMP/Payload"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/Payload" AR-Player-ios-sin-firma.ipa
+          unzip -tq AR-Player-ios-sin-firma.ipa
+          ditto -c -k --sequesterRsrc --keepParent build/ipa/*.xcarchive AR-Player-xcarchive.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: AR-Player-${{ inputs.target }}
-          path: AR-Player.zip
+          name: ${{ matrix.target == 'macos' && 'AR-Player-macos' || 'AR-Player-ios-sin-firma' }}
+          path: ${{ matrix.target == 'macos' && 'AR-Player-macos.zip' || 'AR-Player-ios-sin-firma.ipa' }}
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'ipa'
+        with:
+          name: AR-Player-xcarchive
+          path: AR-Player-xcarchive.zip
+          if-no-files-found: error
+          compression-level: 0

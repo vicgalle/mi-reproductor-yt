@@ -55,6 +55,18 @@ La conexión usa OAuth con PKCE y se renueva mediante el almacén seguro del sis
 
 En modo de desarrollo, Spotify exige Premium al propietario de la aplicación y permite añadir usuarios desde **Users Management**. La API da acceso al contenido de las listas que posees o en las que colaboras. [Modo de desarrollo](https://developer.spotify.com/documentation/web-api/concepts/quota-modes) · [Acceso al contenido de listas](https://developer.spotify.com/documentation/web-api/reference/get-playlists-items)
 
+## Descargar las compilaciones de GitHub Actions
+
+[Compilar AR Player para Apple](https://github.com/vicgalle/mi-reproductor-yt/actions/workflows/build_apple.yml) genera las dos versiones cuando cambian el código de la app, los recursos, `pyproject.toml` o el propio flujo en `main`. Para compilar a mano, pulsa **Run workflow** y elige `ambas`, `macos` o `ipa`.
+
+Abre la ejecución y descarga el paquete que necesites en **Artifacts**. Descomprime el ZIP de GitHub para acceder a su contenido.
+
+| Paquete | Contenido |
+| --- | --- |
+| `AR-Player-macos` | Un ZIP con la aplicación `.app` para Mac, sin notarización de Apple. |
+| `AR-Player-ios-sin-firma` | Un `.ipa` para iPhone y iPad. Hay que firmarlo antes de instalarlo. |
+| `AR-Player-xcarchive` | Un ZIP con el archivo de Xcode para exportar la app de iOS con tu certificado y perfil. |
+
 ## macOS
 
 En **Mi Música**, pulsa **Elegir carpeta** para abrir una biblioteca existente. Las descargas, las carátulas y las letras se guardan en la carpeta activa. En el primer inicio se usa una carpeta propia de AR Player en Application Support.
@@ -107,8 +119,6 @@ Para obtener un `.ipa` instalable, usa el identificador de tu app y los datos de
 flet build ipa --yes --bundle-id "$BUNDLE_ID" --ios-team-id "$TEAM_ID" \
   --ios-provisioning-profile "$PROFILE_NAME" --ios-signing-certificate "Apple Development"
 ```
-
-También puedes generar la app de Mac o el archivo de Xcode para iOS desde **Actions → Compilar AR Player para Apple → Run workflow**.
 
 ---
 
