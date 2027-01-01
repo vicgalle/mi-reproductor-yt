@@ -1,6 +1,6 @@
 [project]
 name = "ar-player"
-version = "1.0.0"
+version = "1.1.0"
 description = "AR Player - Descargador y reproductor local"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [tool.flet]
+build_number = 2
 org = "com.arh"
 company = "ARH"
 copyright = "Copyright (C) 2026 by ARH"
