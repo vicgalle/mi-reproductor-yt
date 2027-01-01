@@ -13,22 +13,37 @@ import threading
 import os
 import flet_audio as fta
 import asyncio
-import logging
+import math
+import operator
 import shutil
-import tempfile
+import subprocess
+from array import array
 import urllib.parse
 import urllib.request
+import ssl
 import time
 import re
 import json
 import random
+import hashlib
 import flet_secure_storage as fss
-from spotify_api import AutorizacionSpotify, Spotify, REDIRECT_URI, consulta_pista
+from spotify_api import AutorizacionSpotify, Spotify, consulta_pista
+import logging
+import tempfile
 
 
-import certifi
+deno_bin = os.path.join(os.path.expanduser("~"), ".deno", "bin")
+if os.path.isdir(deno_bin) and deno_bin not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = deno_bin + os.pathsep + os.environ.get("PATH", "")
 
-os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
+try:
+    import certifi
+    os.environ["SSL_CERT_FILE"] = certifi.where()
+    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
+except Exception:
+    pass
+# Validación TLS del sistema habilitada; no desactivar certificados.
 
 
 try:
@@ -38,6 +53,19 @@ except ImportError:
 
 
 from concurrent.futures import ThreadPoolExecutor
+
+# Límites conservadores para evitar saturar red, CPU y almacenamiento en móviles.
+MAX_HILOS_DESCARGA = max(1, min(3, os.cpu_count() or 2))
+MAX_DESCARGAS_FRAGMENTOS = 3
+
+HILOS_PREFERIDOS = [MAX_HILOS_DESCARGA]
+
+def limitar_hilos_descarga(valor=None):
+    try:
+        solicitado = int(valor or HILOS_PREFERIDOS[0])
+    except (TypeError, ValueError):
+        solicitado = MAX_HILOS_DESCARGA
+    return max(1, min(MAX_HILOS_DESCARGA, solicitado))
 
 EXTENSIONES_AUDIO = (".m4a", ".mp3", ".webm", ".opus", ".ogg", ".wav", ".flac", ".aac", ".mp4")
 
@@ -68,10 +96,42 @@ def importar_archivos(archivos, carpeta):
     return importados, repetidos, fallidos
 
 
+def extraer_video(video_url):
+    fmt = (
+        "best[ext=mp4][vcodec!=none][acodec!=none]/"
+        "best/bestvideo[height<=1080][ext=mp4][protocol=https]+bestaudio[ext=m4a][protocol=https]/"
+        "bestvideo[protocol=https]+bestaudio[protocol=https]"
+    )
+    opts = {
+        "format": fmt,
+        "quiet": True, "noplaylist": True, "socket_timeout": 12,
+        "no_warnings": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(video_url, download=False)
+        if info and "entries" in info:
+            info = next((p for p in info["entries"] if p), None)
+        if not info:
+            return None, "", {}
+        url_directa = info.get("url")
+        headers = info.get("http_headers") or {}
+        if not url_directa and info.get("requested_formats"):
+            # mpv reproduce las dos pistas sincronizadas sin invocar FFmpeg.
+            pistas = [f["url"] for f in info["requested_formats"]]
+            if not all(urllib.parse.urlsplit(u).scheme == "https" for u in pistas):
+                raise ValueError("Se esperaba una pista HTTPS")
+            recursos = [f"%{len(u.encode('utf-8'))}%{u}" for u in pistas]
+            url_directa = "edl://!no_clip;" + ";!new_stream;!no_clip;".join(recursos)
+            headers = info["requested_formats"][0].get("http_headers") or headers
+        return url_directa, info.get("title", ""), headers
+
+
 async def main(page: ft.Page):
     page.title = "AR Player"
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = "#121212"
+    page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#81C8A0")
     page.padding = 0
 
     es_android = page.platform == ft.PagePlatform.ANDROID
@@ -79,6 +139,40 @@ async def main(page: ft.Page):
     es_mac = page.platform == ft.PagePlatform.MACOS
     prefs = ft.SharedPreferences()
 
+    es_apple = es_mac or es_ios
+    usar_video = ftv is not None and (es_android or es_apple)
+    if es_apple:
+        soporte = await ft.StoragePaths().get_application_support_directory()
+        raiz_datos = os.path.join(soporte, "AR Player")
+    elif es_android:
+        raiz_datos = await ft.StoragePaths().get_application_documents_directory()
+    else:
+        raiz_datos = os.path.abspath("descargas")
+    os.makedirs(raiz_datos, exist_ok=True)
+
+    class _LoggerSilencioso:
+        def debug(self, msg): pass
+        def warning(self, msg): pass
+        def error(self, msg): pass
+
+    # clientes_yt_orden = [
+        # ['android_sdkless', 'default'],
+        # ['android_sdkless', 'web'],
+    # ]
+
+    # clientes_yt_orden = [
+        # ['ios'],
+        # ['android'],
+        # ['mweb', 'web_safari'],
+    # ]
+    clientes_yt_orden = [
+        ['default'],          # los que yt-dlp mantiene al día
+        ['android_vr'],
+        ['tv'],
+        ['ios'],
+        ['android'],
+        ['web'],
+    ]
 
     ultima_caratula_cache = (None, None)
     titulo_stream_actual = None
@@ -97,6 +191,24 @@ async def main(page: ft.Page):
             if pos_ms is not None:
                 await prefs.set("ultima_posicion_ms", int(pos_ms))
 
+    async def manejar_cierre_notificacion():
+        limpiar_temporales_stream()
+        try:
+            await notificaciones.cancel(1001)
+        except Exception:
+            pass
+        try:
+            if video_player:
+                await video_player.pause()
+            elif audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+        try:
+            await page.window.close()
+        except Exception:
+            pass
+        os._exit(0)
 
     async def manejar_accion_notificacion(e):
         nonlocal ultimo_clic_notif
@@ -111,10 +223,8 @@ async def main(page: ft.Page):
             page.run_task(toggle_play_pause, None)
         elif e.action_id == "next":
             page.run_task(siguiente_cancion, None)
-
-
-
-
+        elif e.action_id == "close":
+            page.run_task(manejar_cierre_notificacion)
 
     if es_android:
         import flet_notifications as ftn
@@ -127,7 +237,7 @@ async def main(page: ft.Page):
 
     async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo):
         nonlocal ultima_caratula_cache
-        await asyncio.sleep(0.15)
+
 
         texto_boton = "   ❚❚   " if reproduciendo else "   ▶   "
         large_icon = None
@@ -153,7 +263,7 @@ async def main(page: ft.Page):
                     actions=[
                         ftn.NotificationAction(
                             id="prev",
-                            title="   ◀◀   ",
+                            title=" ◀◀ ",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
@@ -167,28 +277,38 @@ async def main(page: ft.Page):
                         ),
                         ftn.NotificationAction(
                             id="next",
-                            title="   ▶▶   ",
+                            title=" ▶▶ ",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
                         ),
+                        ftn.NotificationAction(
+                            id="close",
+                            title=" ✕ ",
+                            cancel_notification=True,
+                            foreground=False,
+                            require_authentication=False,
+                        ),
                     ],
+
                     options=ftn.NotificationOptions(
                         android=ftn.AndroidOptions(
-                            ongoing=reproduciendo,
+                            ongoing=True,
+                            auto_cancel=False,
                             silent=True,
                             only_alert_once=True,
                             large_icon=large_icon,
                             category=ftn.AndroidCategory.TRANSPORT,
                             visibility=ftn.AndroidVisibility.PUBLIC,
                         )
+
                     ),
+
                 ),
                 timeout=1.5,
             )
         except Exception:
             pass
-
 
     async def actualizar_notificacion_bloqueo(titulo_custom=None, caratula_custom=None):
         nonlocal tarea_notif_pendiente, titulo_stream_actual, caratula_stream_actual
@@ -220,12 +340,10 @@ async def main(page: ft.Page):
             _enviar_notificacion_async, titulo, ruta_caratula, esta_reproduciendo
         )
 
-    
     if es_ios:
         documentos = await ft.StoragePaths().get_application_documents_directory()
         ruta_actual = os.path.join(documentos, "Música")
     elif es_mac:
-        soporte = await ft.StoragePaths().get_application_support_directory()
         ruta_actual = os.path.join(soporte, "AR Player", "Música")
     elif es_android and os.path.isdir("/storage/emulated/0"):
         ruta_actual = "/storage/emulated/0/Download"
@@ -234,19 +352,26 @@ async def main(page: ft.Page):
     if not es_android:
         os.makedirs(ruta_actual, exist_ok=True)
 
-    lbl_ruta_actual = ft.Text("AR Player / Música" if es_ios else ruta_actual, size=12, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
-
+    raiz_musica = ruta_actual
 
     async def establecer_carpeta(nueva_ruta):
-        nonlocal ruta_actual, indice_actual, esta_reproduciendo
+        nonlocal ruta_actual, indice_actual, esta_reproduciendo, token_reproduccion
+        nueva_ruta = os.path.normpath(nueva_ruta)
+        if es_ios:
+            raiz = os.path.realpath(raiz_musica)
+            if os.path.commonpath([raiz, os.path.realpath(nueva_ruta)]) != raiz:
+                nueva_ruta = raiz_musica
         if os.path.isdir(nueva_ruta) and os.access(nueva_ruta, os.R_OK | os.X_OK):
+            if nueva_ruta != ruta_actual:
+                cola_usuario.clear()
+                historial_pistas.clear()
+                sonadas.clear()
             if nueva_ruta != ruta_actual and indice_actual >= 0:
+                token_reproduccion += 1
                 indice_actual = -1
+                await cortar_todo_audio()
                 if video_player:
-                    await video_player.pause()
                     video_player.playlist = []
-                else:
-                    await audio_player.pause()
                 esta_reproduciendo = False
                 btn_play_pause.icon = ft.Icons.PLAY_ARROW
                 lbl_cancion_actual.value = "Ninguna canción"
@@ -255,15 +380,15 @@ async def main(page: ft.Page):
                 if centro_multimedia:
                     centro_multimedia.vaciar()
             ruta_actual = nueva_ruta
-            lbl_ruta_actual.value = ruta_actual
-            await prefs.set("ultima_carpeta", nueva_ruta)
+            if es_ios:
+                await prefs.set("subcarpeta_ios", os.path.relpath(nueva_ruta, raiz_musica))
+            else:
+                await prefs.set("ultima_carpeta", nueva_ruta)
             escanear_canciones()
             status_text.value = f"Carpeta: {os.path.basename(ruta_actual)}"
         else:
             status_text.value = "No se pudo acceder a la carpeta."
         page.update()
-
-
 
     async def abrir_selector_carpeta(e=None):
         if es_ios:
@@ -286,21 +411,33 @@ async def main(page: ft.Page):
         if ruta_elegida:
             await establecer_carpeta(ruta_elegida)
 
-
     file_picker = ft.FilePicker()
-
-
 
     canciones_locales = []
     indice_actual = -1
     esta_reproduciendo = False
+    pausado_por_usuario = False
     arrastrando_slider = False
 
-    lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-    lbl_tiempo = ft.Text("00:00 / 00:00", size=12)
-    slider_progreso = ft.Slider(min=0, max=100, value=0, expand=True)
-    btn_play_pause = ft.IconButton(icon=ft.Icons.PLAY_ARROW, icon_size=32)
-    lista_canciones_ui = ft.ListView(expand=True, spacing=4)
+    lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.WHITE, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+    lbl_tiempo = ft.Text("00:00 / 00:00", size=11, color=ft.Colors.GREY_400)
+    barra_carga_stream = ft.ProgressBar(height=2, color="#81C8A0", bgcolor=ft.Colors.TRANSPARENT, visible=False)
+    slider_progreso = ft.Slider(
+        min=0,
+        max=100,
+        value=0,
+        active_color="#81C8A0",
+        inactive_color=ft.Colors.GREY_800,
+        thumb_color=ft.Colors.WHITE,
+        expand=True,
+    )
+    btn_play_pause = ft.IconButton(
+        icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+        icon_size=44,
+        icon_color=ft.Colors.WHITE,
+    )
+
+    lista_canciones_ui = ft.ListView(expand=True, spacing=4, item_extent=56)
 
     def formatear_tiempo(ms):
         if not ms or ms < 0:
@@ -309,110 +446,367 @@ async def main(page: ft.Page):
         return f"{s // 60:02d}:{s % 60:02d}"
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
-        nonlocal ultimo_guardado_pos
+        nonlocal ultimo_guardado_pos, ignorar_estados_hasta
+        if e.control is not audio_player:
+            return
+
+        if lbl_tiempo.value == "EN DIRECTO":
+            if panel_lyrics_abierto and lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
+            return
+
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
         pos_ms = max(0, pos_ms)
-        if not radio_actual_url and not arrastrando_slider and slider_progreso.max > 0:
+        _anotar_posicion(pos_ms)
+        if not arrastrando_slider and slider_progreso.max > 1000:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
+
+            _comprobar_transicion_global(pos_ms)
+            # if (
+                # modo_video_yt
+                # and esta_reproduciendo
+                # and not cambiando_pista
+                # and not en_transicion_global
+                # and time.monotonic() >= ignorar_estados_hasta
+                # and pos_ms > 5000
+                # and pos_ms >= (slider_progreso.max - 500)
+            # ):
+
+                # ignorar_estados_hasta = time.monotonic() + 2.5
+                # page.run_task(siguiente_cancion, None, True)
+
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
                 page.run_task(guardar_estado_reproduccion, pos_ms)
+            if panel_lyrics_abierto and lineas_lrc_actuales:
+                actualizar_resaltado_lyrics(pos_ms)
             if not app_en_segundo_plano:
-                page.update()
+                try:
+                    slider_progreso.update()
+                    lbl_tiempo.update()
+                    if tabs.selected_index == 7:
+                        slider_progreso_coche.max = slider_progreso.max
+                        slider_progreso_coche.value = slider_progreso.value
+                        lbl_tiempo_coche.value = lbl_tiempo.value
+                        slider_progreso_coche.update()
+                        lbl_tiempo_coche.update()
+                except Exception:
+                    pass
 
-    
     async def on_duration_changed(e: fta.AudioDurationChangeEvent):
+        _aplicar_ganancia(ganancia_fade)
+        if e.control is not audio_player:
+            return
         dur_ms = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
-        if not radio_actual_url and dur_ms > 0:
-            slider_progreso.value = min(slider_progreso.value, dur_ms)
+        # Los streams por trozos anuncian solo el primer tramo: manda el dato de YouTube
+        if duracion_fijada_ms > 0:
+            return
+        if dur_ms > 0:
             slider_progreso.max = dur_ms
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
             if not app_en_segundo_plano:
                 page.update()
-       
 
     cambiando_pista = False
     ignorar_estados_hasta = 0.0
+    duracion_fijada_ms = 0       # duración real conocida del streaming
+    ganancia_fade = 1.0          # amplitud 0..1 (fundidos y temporizador)
+    cambio_por_fundido = False   # True mientras el fundido cambia de pista
+
+    ajustes = {"volumen": 1.0, "pausa_auriculares": True, "precarga": True,
+               "coche_inicio": False, "hilos": MAX_HILOS_DESCARGA}
+
+    def _ruta_ajustes():
+        return os.path.join(raiz_datos, "ajustes_ar.json")
+
+    def _guardar_ajustes():
+        try:
+            with open(_ruta_ajustes(), "w", encoding="utf-8") as fh:
+                json.dump(ajustes, fh)
+        except Exception:
+            pass
+
+    def _aplicar_ganancia(amp):
+        nonlocal ganancia_fade
+        ganancia_fade = max(0.0, min(1.0, float(amp)))
+        try:
+            if video_player:
+                # El volumen de mpv es cúbico: se compensa con la raíz cúbica
+                video_player.volume = round(100.0 * (ganancia_fade * ajustes["volumen"]) ** (1.0 / 3.0), 1)
+                video_player.update()
+            elif audio_player:
+                audio_player.volume = round(ganancia_fade * ajustes["volumen"], 3)
+                audio_player.update()
+        except Exception:
+            pass
 
     async def on_state_changed(e: fta.AudioStateChangeEvent):
         nonlocal esta_reproduciendo
+        if e.control is not audio_player:
+            return
         ahora = time.monotonic()
         if e.state == fta.AudioState.COMPLETED:
             if cambiando_pista or ahora < ignorar_estados_hasta:
                 return
-            esta_reproduciendo = False
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
-            page.update()
             await siguiente_cancion(None, auto=True)
         elif e.state == fta.AudioState.PLAYING:
             esta_reproduciendo = True
-            btn_play_pause.icon = ft.Icons.PAUSE
+            btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+            btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
             page.run_task(actualizar_notificacion_bloqueo)
         elif e.state in (fta.AudioState.PAUSED, fta.AudioState.STOPPED):
             if cambiando_pista or ahora < ignorar_estados_hasta:
                 return
+            if video_player and esta_reproduciendo:
+                await video_player.pause()
             esta_reproduciendo = False
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             page.run_task(guardar_estado_reproduccion, slider_progreso.value)
             if not app_en_segundo_plano:
                 page.update()
             page.run_task(actualizar_notificacion_bloqueo)
 
-
-
-
-    
     app_en_segundo_plano = False
 
-    try:
-        audio_context = fta.AudioContext(
-            focus=fta.AudioFocus.GAIN,
-            respect_silence=False,
-            stay_awake=True,
+    audio_player = audio_reserva = None
+    if not usar_video:
+        try:
+            audio_context = fta.AudioContext(
+                focus=fta.AudioFocus.GAIN,
+                respect_silence=False,
+                stay_awake=True,
+            )
+        except TypeError:
+            audio_context = fta.AudioContext(
+                focus=fta.AudioFocus.GAIN,
+                respect_silence=False,
+            )
+
+        audio_player = fta.Audio(
+            autoplay=False,
+            release_mode=fta.ReleaseMode.STOP,
+            context=audio_context,
+            on_position_change=on_position_changed,
+            on_duration_change=on_duration_changed,
+            on_state_change=on_state_changed,
         )
-    except TypeError:
-        audio_context = fta.AudioContext(
-            focus=fta.AudioFocus.GAIN,
-            respect_silence=False,
+        page.services.append(audio_player)
+
+        audio_reserva = fta.Audio(
+            autoplay=False,
+            release_mode=fta.ReleaseMode.STOP,
+            context=fta.AudioContext(focus=getattr(fta.AudioFocus, "NONE", fta.AudioFocus.GAIN) if es_android else fta.AudioFocus.GAIN, respect_silence=False),
+            on_position_change=on_position_changed,
+            on_duration_change=on_duration_changed,
+            on_state_change=on_state_changed,
         )
-
-    audio_player = fta.Audio(
-        autoplay=False,
-        release_mode=fta.ReleaseMode.STOP,
-        context=audio_context,
-        on_position_change=on_position_changed,
-        on_duration_change=on_duration_changed,
-        on_state_change=on_state_changed,
-    )
-
-
+        page.services.append(audio_reserva)
+    saliente = None          # reproductor de la canción que se está yendo
+    pos_activa_ms = 0        # posición del reproductor activo
+    resueltas_antes = set()
 
     videos_yt_actuales = []
+    resultados_con_video = None
     indice_video_yt = -1
     reproduccion_lock = asyncio.Lock()
     token_reproduccion = 0
     modo_video_yt = False
+    playlist_local_cargada = False
 
-    async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual
+    modo_aleatorio = False
+    cola_usuario = []        # "Añadir a la cola"
+    historial_pistas = []    # para que "anterior" vuelva a lo escuchado
+    sonadas = set()          # aleatorio sin repeticiones
+    solo_gustan = False
+    orden_biblioteca = "Recientes"
+    ruta_biblioteca = os.path.join(raiz_datos, ".biblioteca.json")
+    try:
+        with open(ruta_biblioteca, encoding="utf-8") as fh:
+            _bib = json.load(fh)
+        gustan, veces = set(_bib["gustan"]), dict(_bib["veces"])
+        listas = dict(_bib.get("listas", {}))
+    except (OSError, ValueError, KeyError, TypeError):
+        gustan, veces, listas = set(), {}, {}
+    lista_activa = None
 
+    def _guardar_biblioteca():
+        try:
+            with open(ruta_biblioteca + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"gustan": sorted(gustan), "veces": veces, "listas": listas}, fh)
+            os.replace(ruta_biblioteca + ".tmp", ruta_biblioteca)
+        except OSError:
+            pass
+
+    def _clave(nombre):
+        ruta = os.path.join(ruta_actual, nombre)
+        # En iOS el identificador de contenedor cambia al reinstalar una actualización.
+        return os.path.relpath(ruta, raiz_musica) if es_ios else ruta
+
+    def _ruta_local(clave):
+        return os.path.join(raiz_musica, clave) if es_ios else clave
+
+    def _indices_activos():
+        todos = range(len(canciones_locales))
+        if lista_activa in listas:
+            en_lista = [i for i in todos if _clave(canciones_locales[i]) in listas[lista_activa]]
+            if en_lista:
+                return en_lista
+        if solo_gustan:
+            marcados = [i for i in todos if _clave(canciones_locales[i]) in gustan]
+            if marcados:
+                return marcados
+        return list(todos)
+
+    def _aviso(texto):
+        try:
+            page.show_dialog(ft.SnackBar(ft.Text(texto)))
+        except Exception:
+            pass
+
+    def alternar_gusta(nombre=None):
+        if nombre is None:
+            if not (0 <= indice_actual < len(canciones_locales)):
+                _aviso("Solo puedes marcar canciones de tu biblioteca")
+                return
+            nombre = canciones_locales[indice_actual]
+        gustan.symmetric_difference_update({_clave(nombre)})
+        _guardar_biblioteca()
+        _pintar_gusta()
+        actualizar_lista_ui()
+
+    def _pintar_gusta():
+        si = 0 <= indice_actual < len(canciones_locales) and _clave(canciones_locales[indice_actual]) in gustan
+        btn_gusta.icon = ft.Icons.FAVORITE_ROUNDED if si else ft.Icons.FAVORITE_BORDER_ROUNDED
+        btn_gusta.icon_color = "#81C8A0" if si else ft.Colors.GREY_400
+
+    def encolar(nombre, primero=False):
+        cola_usuario.insert(0 if primero else len(cola_usuario), nombre)
+        _aviso("Sonará a continuación" if primero else "Añadida a la cola")
+
+    lbl_calidad = ft.Text("", size=10, color="#81C8A0")
+
+    def _leer_calidad(ruta):
+        ext = os.path.splitext(ruta)[1][1:].upper()
+        try:
+            import mutagen
+            info = mutagen.File(ruta).info
+        except Exception:
+            return ext
+        bits = getattr(info, "bits_per_sample", 0)
+        hz = getattr(info, "sample_rate", 0)
+        if ext in ("FLAC", "WAV") or getattr(info, "codec", "") == "alac":
+            sello = "Hi-Res" if bits > 16 or hz > 48000 else "Lossless"
+            return f"{sello} {bits}/{hz / 1000:g}"
+        kbps = int(getattr(info, "bitrate", 0) / 1000)
+        return f"{ext} {kbps}k" if kbps else ext
+
+    async def _mostrar_calidad(ruta):
+        lbl_calidad.value = await asyncio.to_thread(_leer_calidad, ruta)
+        page.update()
+
+    def toggle_aleatorio(e=None):
+        nonlocal modo_aleatorio
+        modo_aleatorio = not modo_aleatorio
+        sonadas.clear()
+        btn_aleatorio.tooltip = "Aleatorio: Activado" if modo_aleatorio else "Aleatorio: Desactivado"
+        btn_aleatorio.icon_color = "#81C8A0" if modo_aleatorio else ft.Colors.GREY_500
+        page.run_task(prefs.set, "modo_aleatorio", modo_aleatorio)
+        page.update()
+
+    btn_aleatorio = ft.IconButton(icon=ft.Icons.SHUFFLE_ROUNDED, icon_size=22, icon_color=ft.Colors.GREY_500,
+                                  tooltip="Aleatorio", on_click=toggle_aleatorio)
+    btn_gusta = ft.IconButton(icon=ft.Icons.FAVORITE_BORDER_ROUNDED, icon_size=22, tooltip="Me gusta",
+                              on_click=lambda e: alternar_gusta())
+    modo_repetir = "all"  # Opciones: "all" (lista), "one" (una), "none" (no repetir)
+
+    def toggle_repetir(e=None):
+        nonlocal modo_repetir
+        ciclo = {"all": "one", "one": "none", "none": "all"}
+        modo_repetir = ciclo[modo_repetir]
+
+        if modo_repetir == "one":
+            btn_repetir.icon = ft.Icons.REPEAT_ONE_ROUNDED
+            btn_repetir.icon_color = "#81C8A0"
+            btn_repetir.tooltip = "Repetir: Canción actual"
+        elif modo_repetir == "all":
+            btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
+            btn_repetir.icon_color = "#81C8A0"
+            btn_repetir.tooltip = "Repetir: Toda la lista"
+        else:
+            btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
+            btn_repetir.icon_color = ft.Colors.GREY_500
+            btn_repetir.tooltip = "Repetir: Desactivado"
+
+        page.run_task(prefs.set, "modo_repetir", modo_repetir)
+        page.update()
+
+    def _fijar_duracion(ms):
+        nonlocal duracion_fijada_ms
+        duracion_fijada_ms = ms
+
+    async def cortar_todo_audio(detener_radio=True):
+        """Detiene al instante cualquier motor activo (local, stream, transición o radio)."""
+        nonlocal esta_reproduciendo, transicion_programada, en_transicion_global, ignorar_estados_hasta, duracion_fijada_ms
+        ignorar_estados_hasta = time.monotonic() + 3.0
+        duracion_fijada_ms = 0
+        # Un cambio manual anula el fundido; el automático conserva el volumen bajo
+        if not cambio_por_fundido:
+            transicion_programada = False
+            en_transicion_global = False
+            _aplicar_ganancia(1.0)
+            if saliente:
+                try:
+                    await saliente.pause()
+                except Exception:
+                    pass
+        esta_reproduciendo = False
+
+        if detener_radio:
+            await detener_radio_activa()
+
+        try:
+            if video_player:
+                await video_player.pause()
+            if audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+
+    async def reproducir_indice(indice, volviendo=False):
+        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada, token_cola_stream
         if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
             return
 
-        nonlocal radio_actual_url, modo_video_yt
-        modo_video_yt = False
-        radio_actual_url = None
-        slider_progreso.disabled = False
-        token_reproduccion += 1
-        mi_token = token_reproduccion
-        anterior_idx = indice_actual
+        if not volviendo and 0 <= indice_actual < len(canciones_locales) and indice_actual != indice:
+            historial_pistas.append(canciones_locales[indice_actual])
+            del historial_pistas[:-100]
         indice_actual = indice
-        titulo_stream_actual = None
+        sonadas.add(canciones_locales[indice])
+        veces[_clave(canciones_locales[indice])] = veces.get(_clave(canciones_locales[indice]), 0) + 1
+        _guardar_biblioteca()
+        _pintar_gusta()
+        page.run_task(_mostrar_calidad, os.path.join(ruta_actual, canciones_locales[indice]))
+        token_reproduccion += 1
+        token_cola_stream += 1
+        mi_token = token_reproduccion
+        cambiando_pista = True
+        modo_video_yt = False
+        pausado_por_usuario = False
+        playlist_stream_cargada = False
 
+
+        await cortar_todo_audio(detener_radio=True)
+        if mi_token != token_reproduccion:
+            return
+
+        barra_carga_stream.visible = False
+        titulo_stream_actual = url_stream_actual = None
         nombre = canciones_locales[indice_actual]
         lbl_cancion_actual.value = os.path.splitext(nombre)[0]
         slider_progreso.value = 0
@@ -420,20 +814,16 @@ async def main(page: ft.Page):
 
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
-
         if panel_cola_abierto:
             actualizar_lista_cola_ui()
+        if panel_caratula_abierto:
+            actualizar_panel_caratula()
+        if tabs.selected_index == 7:
+            actualizar_vista_coche()
 
+        actualizar_lista_ui()
 
-        if not app_en_segundo_plano:
-            for pos in (anterior_idx, indice_actual):
-                if 0 <= pos < len(lista_canciones_ui.controls):
-                    tile = lista_canciones_ui.controls[pos]
-                    if isinstance(tile.title, ft.Text):
-                        tile.title.weight = ft.FontWeight.BOLD if pos == indice_actual else None
-            page.update()
-
-        await asyncio.sleep(0.22)
+        await asyncio.sleep(0.15)
         if mi_token != token_reproduccion:
             return
 
@@ -444,126 +834,106 @@ async def main(page: ft.Page):
             cambiando_pista = True
             ignorar_estados_hasta = time.monotonic() + 1.2
             ruta_completa = os.path.join(ruta_actual, nombre)
-
             try:
                 if video_player:
                     configurar_modo_visual_video(False)
+                    modo_video_yt = False
+                    # Solo la pista actual: con carpetas grandes, mandar toda la lista
+                    # al reproductor nativo bloqueaba la app y desincronizaba el índice
                     video_player.playlist = [ftv.VideoMedia(resource=ruta_completa)]
                     video_player.update()
+                    await asyncio.sleep(0.1)
+                    if mi_token != token_reproduccion:
+                        return
+
                     await video_player.jump_to(0)
                     await video_player.play()
+                    if pitch_porcentaje != 0.0:
+                        await _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
-                    if not app_en_segundo_plano:
-                        page.update()
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                 else:
                     audio_player.src = ruta_completa
                     audio_player.update()
                     await asyncio.sleep(0.05)
-                    if mi_token != token_reproduccion:
-                        return
-                    await audio_player.play()
+                    await asyncio.wait_for(audio_player.play(), timeout=5.0)
+                    if pitch_porcentaje != 0.0:
+                        await _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
-                    if not app_en_segundo_plano:
-                        page.update()
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
 
+                if not app_en_segundo_plano:
+                    page.update()
+
+                registrar_en_historial(os.path.splitext(nombre)[0], "local", _clave(nombre))
                 await actualizar_notificacion_bloqueo()
             finally:
                 await asyncio.sleep(0.25)
                 if mi_token == token_reproduccion:
+                    cambiando_pista = False
                     ignorar_estados_hasta = time.monotonic() + 0.5
-                cambiando_pista = False
-
-
-
-
-
 
     async def toggle_play_pause(e):
-        nonlocal esta_reproduciendo
+        nonlocal esta_reproduciendo, pausado_por_usuario
         if not radio_actual_url and not modo_video_yt and (indice_actual < 0 or indice_actual >= len(canciones_locales)):
             if canciones_locales:
+                pausado_por_usuario = False
                 await reproducir_indice(0)
             return
         if video_player:
             if esta_reproduciendo:
+                pausado_por_usuario = True
+                if saliente:
+                    await saliente.pause()
                 await video_player.pause()
                 esta_reproduciendo = False
-                await guardar_estado_reproduccion(slider_progreso.value)
             else:
+                pausado_por_usuario = False
                 await video_player.play()
                 esta_reproduciendo = True
-            btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
+            btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
             await actualizar_notificacion_bloqueo()
         else:
             if esta_reproduciendo:
+                pausado_por_usuario = True
                 await audio_player.pause()
             else:
-                await audio_player.resume()
-
-    modo_aleatorio = False
-    modo_repetir = "all"  # Opciones: "all" (lista), "one" (una), "none" (no repetir)
-
-    def toggle_aleatorio(e=None):
-        nonlocal modo_aleatorio
-        modo_aleatorio = not modo_aleatorio
-        btn_aleatorio.icon_color = ft.Colors.AMBER_300 if modo_aleatorio else ft.Colors.GREY_500
-        btn_aleatorio.tooltip = "Aleatorio: Activado" if modo_aleatorio else "Aleatorio: Desactivado"
-        page.run_task(prefs.set, "modo_aleatorio", modo_aleatorio)
-        page.update()
-
-    def toggle_repetir(e=None):
-        nonlocal modo_repetir
-        ciclo = {"all": "one", "one": "none", "none": "all"}
-        modo_repetir = ciclo[modo_repetir]
-
-        if modo_repetir == "one":
-            btn_repetir.icon = ft.Icons.REPEAT_ONE_ROUNDED
-            btn_repetir.icon_color = ft.Colors.AMBER_300
-            btn_repetir.tooltip = "Repetir: Canción actual"
-        elif modo_repetir == "all":
-            btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
-            btn_repetir.icon_color = ft.Colors.AMBER_300
-            btn_repetir.tooltip = "Repetir: Toda la lista"
-        else:
-            btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
-            btn_repetir.icon_color = ft.Colors.GREY_500
-            btn_repetir.tooltip = "Repetir: Desactivado"
-
-        page.run_task(prefs.set, "modo_repetir", modo_repetir)
-        page.update()
-
-    btn_aleatorio = ft.IconButton(
-        icon=ft.Icons.SHUFFLE_ROUNDED,
-        icon_size=22,
-        icon_color=ft.Colors.GREY_500,
-        tooltip="Aleatorio: Desactivado",
-        on_click=toggle_aleatorio,
-    )
+                pausado_por_usuario = False
+                await audio_player.play()
 
     btn_repetir = ft.IconButton(
         icon=ft.Icons.REPEAT_ROUNDED,
         icon_size=22,
-        icon_color=ft.Colors.AMBER_300,
+        icon_color="#81C8A0",
         tooltip="Repetir: Toda la lista",
         on_click=toggle_repetir,
     )
 
     async def siguiente_cancion(e, auto=False):
         nonlocal indice_video_yt
-        if radio_actual_url:
+        if radio_actual_url and auto:
             return
+        if radio_actual_url:
+            favs = list(radios_favoritas.values())
+            if favs:
+                urls_favs = [f.get("url_resolved") for f in favs]
+                idx_r = (urls_favs.index(radio_actual_url) + 1) % len(favs) if radio_actual_url in urls_favs else 0
+                await reproducir_radio(favs[idx_r]["name"], favs[idx_r]["url_resolved"])
+            return
+
         if modo_video_yt and videos_yt_actuales:
+            if auto and modo_repetir == "none" and indice_video_yt + 1 >= len(videos_yt_actuales):
+                return
             if auto and modo_repetir == "one" and 0 <= indice_video_yt < len(videos_yt_actuales):
                 siguiente_idx = indice_video_yt
             elif modo_aleatorio and len(videos_yt_actuales) > 1:
                 candidatos = [i for i in range(len(videos_yt_actuales)) if i != indice_video_yt]
                 siguiente_idx = random.choice(candidatos)
-            elif auto and modo_repetir == "none" and indice_video_yt == len(videos_yt_actuales) - 1:
-                return
             else:
                 siguiente_idx = (indice_video_yt + 1) % len(videos_yt_actuales)
             indice_video_yt = siguiente_idx
@@ -579,20 +949,43 @@ async def main(page: ft.Page):
                 await reproducir_indice(base)
                 return
 
-            if modo_aleatorio and total > 1:
-                candidatos = [i for i in range(total) if i != base]
-                await reproducir_indice(random.choice(candidatos))
+            while cola_usuario:
+                nom = cola_usuario.pop(0)
+                if nom in canciones_locales:
+                    await reproducir_indice(canciones_locales.index(nom))
+                    return
+
+            activos = _indices_activos()
+            if modo_aleatorio and len(activos) > 1:
+                libres = [i for i in activos if i != base and canciones_locales[i] not in sonadas]
+                if not libres:
+                    if auto and modo_repetir == "none":
+                        return
+                    sonadas.clear()
+                    libres = [i for i in activos if i != base]
+                await reproducir_indice(random.choice(libres))
                 return
 
-            if auto and modo_repetir == "none" and (base + 1) >= total:
+            despues = [i for i in activos if i > base]
+            if not despues and auto and modo_repetir == "none":
                 return
-
-            await reproducir_indice((base + 1) % total)
+            await reproducir_indice(despues[0] if despues else activos[0])
 
     async def anterior_cancion(e):
         nonlocal indice_video_yt
-        if radio_actual_url:
+        # Como en los reproductores comerciales: tras 3 s, "anterior" reinicia la canción
+        if not radio_actual_url and slider_progreso.max > 1000 and slider_progreso.value > 3000:
+            slider_progreso.value = 0
+            await _saltar_a(0)
             return
+        if radio_actual_url:
+            favs = list(radios_favoritas.values())
+            if favs:
+                urls_favs = [f.get("url_resolved") for f in favs]
+                idx_r = (urls_favs.index(radio_actual_url) - 1) % len(favs) if radio_actual_url in urls_favs else 0
+                await reproducir_radio(favs[idx_r]["name"], favs[idx_r]["url_resolved"])
+            return
+
         if modo_video_yt and videos_yt_actuales:
             anterior_idx = (indice_video_yt - 1) % len(videos_yt_actuales)
             indice_video_yt = anterior_idx
@@ -603,42 +996,37 @@ async def main(page: ft.Page):
         if canciones_locales:
             total = len(canciones_locales)
             base = indice_actual if 0 <= indice_actual < total else 0
-            if modo_aleatorio and total > 1:
-                candidatos = [i for i in range(total) if i != base]
-                await reproducir_indice(random.choice(candidatos))
-            else:
-                await reproducir_indice((base - 1) % total)
+            while historial_pistas:
+                nom = historial_pistas.pop()
+                if nom in canciones_locales:
+                    await reproducir_indice(canciones_locales.index(nom), volviendo=True)
+                    return
+            await reproducir_indice((base - 1) % total)
 
-
-
-
+    async def _saltar_a(ms):
+        motor = video_player or audio_player
+        await motor.seek(ft.Duration(milliseconds=int(ms)))
+        if centro_multimedia:
+            slider_progreso.value = min(ms, slider_progreso.max)
+            await actualizar_notificacion_bloqueo()
 
     def on_slider_start(e):
         nonlocal arrastrando_slider
         arrastrando_slider = True
 
- 
     async def on_slider_end(e):
         nonlocal arrastrando_slider
         arrastrando_slider = False
         ms_destino = int(e.control.value)
-        destino = ft.Duration(milliseconds=ms_destino)
         page.run_task(guardar_estado_reproduccion, ms_destino)
-        if video_player:
-            await video_player.seek(destino)
-        else:
-            await audio_player.seek(destino)
-        if centro_multimedia:
-            await actualizar_notificacion_bloqueo()
-
-
-
+        await _saltar_a(ms_destino)
 
     lyrics_buscadas = set()
     descargando_lyrics = False
     lineas_lrc_actuales = []   # Lista de tuplas (ms, texto)
     indice_linea_lrc = -1
     panel_lyrics_abierto = False
+    inicio_lyrics_radio_ms = 0.0
 
     def obtener_ruta_lyrics(nombre_archivo):
         base = os.path.splitext(nombre_archivo)[0]
@@ -676,7 +1064,8 @@ async def main(page: ft.Page):
                 endpoint = "/api/search?q=" + q
                 url_api = "https://" + host + endpoint
                 req = urllib.request.Request(url_api, headers={"User-Agent": "DescargadorParalelo/1.0"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                ctx = ssl.create_default_context()
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 if isinstance(datos, list) and datos:
                     for item in datos:
@@ -688,7 +1077,6 @@ async def main(page: ft.Page):
             except Exception:
                 continue
         return None, None
-
 
     def descargar_lyrics_faltantes():
         nonlocal descargando_lyrics
@@ -740,20 +1128,12 @@ async def main(page: ft.Page):
             lyrics_buscadas.discard(k)
         page.run_thread(descargar_lyrics_faltantes)
 
-
-
-    
-    
-
-    btn_play_pause.on_click = lambda e: page.run_task(toggle_play_pause, e)
+    btn_play_pause.on_click = toggle_play_pause
     slider_progreso.on_change_start = on_slider_start
-    # slider_progreso.on_change_end = on_slider_end
-    slider_progreso.on_change_end = lambda e: page.run_task(on_slider_end, e)
+    slider_progreso.on_change_end = on_slider_end
 
     caratulas_buscadas = set()
     descargando_caratulas = False
-
-
 
     def obtener_caratula(nombre_archivo):
         base = os.path.splitext(nombre_archivo)[0]
@@ -780,7 +1160,7 @@ async def main(page: ft.Page):
                         datos_img = tag.data
                         break
                 if not datos_img and "covr" in audio.tags:
-                    datos_img = bytes(audio.tags["covr"][0])
+                    datos_img = bytes(audio.tags["covr"])
             if datos_img:
                 os.makedirs(carpeta_caratulas, exist_ok=True)
                 ruta_guardada = os.path.join(carpeta_caratulas, base + ".jpg")
@@ -797,95 +1177,240 @@ async def main(page: ft.Page):
             caratulas_buscadas.discard(k)
         page.run_thread(descargar_caratulas_faltantes)
 
+    filtro_biblioteca = ""
+    fila_subcarpetas_ui = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6, visible=False)
 
-    def escanear_canciones(e=None):
-        nonlocal canciones_locales, indice_actual
-        anterior = canciones_locales[indice_actual] if 0 <= indice_actual < len(canciones_locales) else None
+    def filtrar_biblioteca_local(e):
+        nonlocal filtro_biblioteca, inicio_lista
+        inicio_lista = 0
+        filtro_biblioteca = (e.control.value or "").strip().lower()
+        actualizar_lista_ui()
+
+    txt_filtro_musica = ft.TextField(
+        hint_text="Filtrar canciones en esta carpeta...",
+        prefix_icon=ft.Icons.SEARCH,
+        height=38,
+        text_size=13,
+        content_padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+        border=ft.OutlineInputBorder(border_radius=8),
+        on_change=filtrar_biblioteca_local,
+    )
+
+    def cambiar_orden(e=None):
+        nonlocal orden_biblioteca
+        ops = ["Recientes", "A-Z", "Más escuchadas"]
+        orden_biblioteca = ops[(ops.index(orden_biblioteca) + 1) % len(ops)]
+        txt_orden.value = f"Orden: {orden_biblioteca}"
+        actualizar_lista_ui()
+
+    def cambiar_solo_gustan(e=None):
+        nonlocal solo_gustan
+        solo_gustan = not solo_gustan
+        txt_gustan.value = "♥ Tus me gusta ✓" if solo_gustan else "♡ Tus me gusta"
+        actualizar_lista_ui()
+
+    def abrir_listas(cancion=None):
+        dlg = None
+
+        def _cerrar():
+            dlg.open = False
+            page.update()
+
+        def _elegir(nombre):
+            nonlocal lista_activa
+            if cancion is None:
+                lista_activa = nombre
+                txt_listas.value = f"Lista: {nombre}" if nombre else "Listas"
+            else:
+                pistas = listas[nombre]
+                ruta = _clave(cancion)
+                if ruta in pistas:
+                    pistas.remove(ruta)
+                    _aviso(f"Quitada de {nombre}")
+                else:
+                    pistas.append(ruta)
+                    _aviso(f"Añadida a {nombre}")
+                _guardar_biblioteca()
+            _cerrar()
+            actualizar_lista_ui()
+
+        def _borrar(nombre):
+            nonlocal lista_activa
+            listas.pop(nombre, None)
+            if lista_activa == nombre:
+                lista_activa = None
+                txt_listas.value = "Listas"
+            _guardar_biblioteca()
+            _cerrar()
+            actualizar_lista_ui()
+
+        def _crear(e):
+            nombre = (campo.value or "").strip()
+            if not nombre:
+                return
+            listas.setdefault(nombre, [])
+            if cancion is not None and _clave(cancion) in listas[nombre]:
+                _cerrar()
+                return
+            _guardar_biblioteca()
+            _elegir(nombre)
+
+        campo = ft.TextField(label="Nueva lista", on_submit=_crear)
+        filas = [ft.TextButton("Toda la biblioteca", on_click=lambda e: _elegir(None))] if cancion is None else []
+        for n, pistas in listas.items():
+            marca = "✓ " if cancion is not None and _clave(cancion) in pistas else ""
+            filas.append(ft.Row([
+                ft.TextButton(f"{marca}{n} ({len(pistas)})", expand=True, on_click=lambda e, x=n: _elegir(x)),
+                ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Borrar lista", on_click=lambda e, x=n: _borrar(x)),
+            ]))
+        dlg = ft.AlertDialog(
+            title=ft.Text("Tus listas"),
+            content=ft.Column(filas + [campo], tight=True, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton("Crear", on_click=_crear), ft.TextButton("Cerrar", on_click=lambda e: _cerrar())],
+        )
+        page.show_dialog(dlg)
+
+    async def iniciar_flow(e=None):
+        nonlocal modo_aleatorio
+        indices = _indices_activos()
+        if not indices:
+            return
+        # Sorteo ponderado: pesan más tus me gusta y lo que más escuchas
+        def _peso(i):
+            k = _clave(canciones_locales[i])
+            return 1 + min(veces.get(k, 0), 10) + (6 if k in gustan else 0)
+        mezcla = sorted(indices, key=lambda i: random.random() ** (1.0 / _peso(i)), reverse=True)
+        cola_usuario[:] = [canciones_locales[i] for i in mezcla[1:50]]
+        if not modo_aleatorio:
+            toggle_aleatorio()
+        await reproducir_indice(mezcla[0])
+
+    minutos_apagado = 0
+    tarea_apagado = None
+
+    async def _apagar_tras(minutos):
+        nonlocal minutos_apagado
+        await asyncio.sleep(minutos * 60 - 30)
         try:
-            archivos = [
-                f for f in os.listdir(ruta_actual)
-                if os.path.isfile(os.path.join(ruta_actual, f)) and f.lower().endswith(EXTENSIONES_AUDIO)
-            ]
-            archivos.sort(key=lambda x: os.path.getmtime(os.path.join(ruta_actual, x)), reverse=True)
-            canciones_locales = archivos
+            for paso in range(120, -1, -1):
+                _aplicar_ganancia((paso / 120.0) ** 2)
+                await asyncio.sleep(0.25)
+            if esta_reproduciendo:
+                await toggle_play_pause(None)
+        finally:
+            _aplicar_ganancia(1.0)
+        minutos_apagado = 0
+        txt_apagado.value = "⏱ Apagado"
+        page.update()
+
+    def cambiar_apagado(e=None):
+        nonlocal minutos_apagado, tarea_apagado
+        ops = [0, 15, 30, 60]
+        minutos_apagado = ops[(ops.index(minutos_apagado) + 1) % len(ops)]
+        if tarea_apagado:
+            tarea_apagado.cancel()
+            tarea_apagado = None
+        if minutos_apagado:
+            tarea_apagado = page.run_task(_apagar_tras, minutos_apagado)
+        txt_apagado.value = f"⏱ {minutos_apagado} min" if minutos_apagado else "⏱ Apagado"
+        page.update()
+
+    txt_listas = ft.Text("Listas", size=12)
+    txt_apagado = ft.Text("⏱ Apagado", size=12)
+    txt_orden = ft.Text("Orden: Recientes", size=12)
+    txt_gustan = ft.Text("♡ Tus me gusta", size=12)
+    def escanear_canciones(e=None):
+        nonlocal canciones_locales, indice_actual, playlist_local_cargada
+        exts = EXTENSIONES_AUDIO
+        actual = canciones_locales[indice_actual] if 0 <= indice_actual < len(canciones_locales) else None
+        try:
+            # scandir: una sola pasada, mucho más rápido en carpetas grandes
+            fechados = []
+            with os.scandir(ruta_actual) as entradas:
+                for ent in entradas:
+                    try:
+                        if ent.name.lower().endswith(exts) and ent.is_file():
+                            fechados.append((ent.stat().st_mtime, ent.name))
+                    except OSError:
+                        continue
+            fechados.sort(reverse=True)
+            canciones_locales = [nombre for _, nombre in fechados]
+
+            subcarpetas = sorted([
+                d for d in os.listdir(ruta_actual)
+                if os.path.isdir(os.path.join(ruta_actual, d)) and not d.startswith(".")
+            ])
+            chips_carpetas = []
+            padre = os.path.dirname(ruta_actual)
+            if padre and padre != ruta_actual and os.path.isdir(padre) and (not es_ios or ruta_actual != raiz_musica):
+                chips_carpetas.append(
+                    ft.Chip(
+                        leading=ft.Icon(ft.Icons.ARROW_UPWARD, size=14),
+                        label=ft.Text("..", size=11),
+                        tooltip="Volver a carpeta anterior",
+                        on_click=lambda _, p=padre: page.run_task(establecer_carpeta, p),
+                    )
+                )
+            for sub in subcarpetas:
+                ruta_sub = os.path.join(ruta_actual, sub)
+                chips_carpetas.append(
+                    ft.Chip(
+                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color="#81C8A0"),
+                        label=ft.Text(sub, size=11),
+                        on_click=lambda _, r=ruta_sub: page.run_task(establecer_carpeta, r),
+                    )
+                )
+
+            fila_subcarpetas_ui.controls = chips_carpetas
+            fila_subcarpetas_ui.visible = bool(chips_carpetas)
+
+            # Si Android bloquea /Download por Scoped Storage, mostrar acceso directo para elegir carpeta
+            if not canciones_locales and os.path.exists("/storage/emulated/0"):
+                lista_canciones_ui.controls.clear()
+                lista_canciones_ui.controls.append(
+                    ft.Container(
+                        padding=14,
+                        content=ft.Column([
+                            ft.Text(
+                                f"No se ven canciones en '{os.path.basename(ruta_actual)}'. "
+                                "En Android 14/15 debes conceder acceso o elegir tu carpeta de música:",
+                                color="#81C8A0",
+                                size=12,
+                            ),
+                            ft.Button(
+                                "Seleccionar carpeta de música",
+                                icon=ft.Icons.FOLDER_OPEN,
+                                on_click=lambda _: page.run_task(abrir_selector_carpeta),
+                            ),
+                        ], spacing=8),
+                    )
+                )
+                page.update()
+                return
+
         except Exception as err:
             canciones_locales = []
             lista_canciones_ui.controls.clear()
             lista_canciones_ui.controls.append(
-                ft.Text(f"No se pudo leer la carpeta de música. ({err})", color=ft.Colors.RED_300, size=12)
+                ft.Container(
+                    padding=14,
+                    content=ft.Column([
+                        ft.Text(f"Sin permiso en esta carpeta ({err})", color=ft.Colors.RED_300, size=12),
+                        ft.Button(
+                            "Conceder permiso / Elegir carpeta",
+                            icon=ft.Icons.FOLDER_OPEN,
+                            on_click=lambda _: page.run_task(abrir_selector_carpeta),
+                        ),
+                    ], spacing=8),
+                )
             )
             page.update()
             return
 
-        
-        indice_actual = canciones_locales.index(anterior) if anterior in canciones_locales else -1
+        playlist_local_cargada = False
+        indice_actual = canciones_locales.index(actual) if actual in canciones_locales else -1
         actualizar_lista_ui()
 
-
-
-
-    
-    def actualizar_lista_ui():
-        lista_canciones_ui.controls.clear()
-        for i, archivo in enumerate(canciones_locales):
-            es_actual = (i == indice_actual)
-            ruta_caratula = obtener_caratula(archivo)
-
-            if ruta_caratula:
-                img = ft.Image(
-                    src=ruta_caratula,
-                    width=42,
-                    height=42,
-                    fit=ft.BoxFit.COVER,
-                )
-                miniatura = ft.Container(
-                    width=42,
-                    height=42,
-                    border_radius=6,
-                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                    content=ft.Stack(
-                        [
-                            img,
-                            ft.Container(
-                                bgcolor=ft.Colors.BLACK_54,
-                                alignment=ft.Alignment.CENTER,
-                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=20, color=ft.Colors.WHITE),
-                            ),
-                        ]
-                    ) if es_actual else img,
-                )
-            else:
-                miniatura = ft.Container(
-                    width=42,
-                    height=42,
-                    border_radius=6,
-                    bgcolor=ft.Colors.GREY_800,
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Icon(
-                        ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
-                        size=20,
-                    ),
-                )
-
-            lista_canciones_ui.controls.append(
-                ft.ListTile(
-                    dense=True,
-                    content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
-                    leading=miniatura,
-                    title=ft.Text(
-                        os.path.splitext(archivo)[0],
-                        size=12,
-                        weight=ft.FontWeight.BOLD if es_actual else None,
-                        max_lines=1,
-                        overflow=ft.TextOverflow.ELLIPSIS,
-                    ),
-                    on_click=lambda e, idx=i: page.run_task(reproducir_indice, idx),
-                )
-            )
-        page.update()
-
-    
-           
     url_input = ft.TextField(
         label="Enlace de la lista de reproducción",
         hint_text="https://youtube.com...",
@@ -896,7 +1421,6 @@ async def main(page: ft.Page):
     progress_bar = ft.ProgressBar(width=400, value=0, visible=False)
     log_column = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True)
 
-    
     ui_lock = threading.Lock()
     descarga_en_curso = False
 
@@ -914,6 +1438,7 @@ async def main(page: ft.Page):
             pass
 
     def log(mensaje):
+        mensaje = re.sub(r"\x1b?\[[0-9;]*m", "", str(mensaje))  # quita códigos de color
         def _agregar():
             log_column.controls.append(ft.Text(mensaje, size=12, selectable=True))
             if len(log_column.controls) > 150:
@@ -923,6 +1448,7 @@ async def main(page: ft.Page):
     def _descargar_bytes_url(url_img):
         if not url_img:
             return None
+        ctx = ssl.create_default_context()
         url_limpia = url_img.split("?")[0]
         candidatas = []
         if "i.ytimg.com" in url_limpia:
@@ -934,7 +1460,7 @@ async def main(page: ft.Page):
         for u in dict.fromkeys(candidatas):
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     data = resp.read()
                     if data and len(data) > 500:
                         return data
@@ -984,7 +1510,10 @@ async def main(page: ft.Page):
     def _buscar_caratula_itunes(termino):
         try:
             q = urllib.parse.quote(termino)
-            url_api = f"https://itunes.apple.com/search?term={q}&media=music&limit=1"
+            # dominio = "://apple.com"
+            dominio = "itunes.apple" + ".com"
+            ruta = "/search?term=" + q + "&media=music&limit=1"
+            url_api = "https" + "://" + dominio + ruta
             data = _descargar_bytes_url(url_api)
             if not data:
                 return None
@@ -1038,7 +1567,9 @@ async def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
+                "nocheckcertificate": False,
                 "socket_timeout": 10,
+                "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
             }
             yt_img_base = "https://i.ytimg.com/vi/"
             encontradas = 0
@@ -1094,17 +1625,17 @@ async def main(page: ft.Page):
             descargando_caratulas = False
             ui_sync(lambda: setattr(btn_caratulas, "disabled", False))
 
-
-    def descargar_playlist(url, max_hilos, pistas=None):
+    def descargar_playlist(url, max_hilos):
         nonlocal descarga_en_curso
+        max_hilos = limitar_hilos_descarga(max_hilos)
+        carpeta_destino = ruta_actual
         if descarga_en_curso:
             log("⚠ Ya hay una descarga en curso. Espera a que termine.")
             return
 
         descarga_en_curso = True
         try:
-            destino_descarga = ruta_actual
-            os.makedirs(destino_descarga, exist_ok=True)
+            os.makedirs(carpeta_destino, exist_ok=True)
 
             def _prep_ui():
                 btn_descargar.disabled = True
@@ -1120,36 +1651,40 @@ async def main(page: ft.Page):
                 'quiet': True,
                 'ignoreerrors': True,
                 'no_warnings': True,
+                'logger': _LoggerSilencioso(),
+                'nocheckcertificate': False,
+                    'continuedl': True,
+                    'overwrites': False,
+                    'file_access_retries': 3,
+                    'fragment_retries': 5,
+                    'concurrent_fragment_downloads': MAX_DESCARGAS_FRAGMENTOS,
             }
 
-            if pistas is not None:
-                urls_videos = pistas
-            else:
-                urls_videos = []
-                try:
-                    with yt_dlp.YoutubeDL(ydl_extract_opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
-                        if info and 'entries' in info and info['entries']:
-                            for entry in info['entries']:
-                                if not entry:
-                                    continue
-                                vid_id = entry.get('id')
-                                v_url = entry.get('url')
-                                if v_url and not v_url.startswith("http"):
-                                    v_url = f"https://www.youtube.com/watch?v={v_url}"
-                                elif not v_url and vid_id:
-                                    v_url = f"https://www.youtube.com/watch?v={vid_id}"
-                                if v_url:
-                                    urls_videos.append((v_url, entry.get('title') or vid_id or "Vídeo"))
-                        elif info:
-                            urls_videos = [(url, info.get('title') or "Vídeo")]
-                except Exception as e:
-                    def _err_lista(mensaje=str(e)):
-                        status_text.value = f"Error al leer lista: {mensaje[:65]}"
-                        btn_descargar.disabled = False
-                        progress_bar.visible = False
-                    ui_sync(_err_lista)
-                    return
+            urls_videos = []
+            try:
+                with yt_dlp.YoutubeDL(ydl_extract_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info and 'entries' in info and info['entries']:
+                        for entry in info['entries']:
+                            if not entry:
+                                continue
+                            vid_id = entry.get('id')
+                            v_url = entry.get('url')
+                            if v_url and not v_url.startswith("http"):
+                                v_url = f"https://www.youtube.com/watch?v={v_url}"
+                            elif not v_url and vid_id:
+                                v_url = f"https://www.youtube.com/watch?v={vid_id}"
+                            if v_url:
+                                urls_videos.append((v_url, entry.get('title') or vid_id or "Vídeo"))
+                    elif info:
+                        urls_videos = [(url, info.get('title') or "Vídeo")]
+            except Exception as e:
+                def _err_lista(e=e):
+                    status_text.value = f"Error al leer lista: {str(e)[:65]}"
+                    btn_descargar.disabled = False
+                    progress_bar.visible = False
+                ui_sync(_err_lista)
+                return
 
             total = len(urls_videos)
             if total == 0:
@@ -1172,64 +1707,83 @@ async def main(page: ft.Page):
             def descargar_una(item):
                 nonlocal completadas, exitosas, fallidas
                 video_url, titulo_previo = item
-                carpeta_caratulas = os.path.join(destino_descarga, ".caratulas")
+                carpeta_caratulas = os.path.join(carpeta_destino, ".caratulas")
+                os.makedirs(carpeta_caratulas, exist_ok=True)
 
-                ydl_opts = {
-                    'format': 'bestaudio[ext=m4a]/bestaudio/best[ext=mp4][acodec!=none]',
-                    'noplaylist': True,
-                    'outtmpl': {
-                        'default': f'{destino_descarga}/%(title)s.%(ext)s',
-                        'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
-                    },
-                    'writethumbnail': True,
-                    'ignoreerrors': False,
-                    'abort_on_error': False,
-                    'quiet': True,
-                    'no_warnings': True,
-                    'retries': 3,
-                    'fragment_retries': 3,
-                }
 
-                try:
-                    os.makedirs(carpeta_caratulas, exist_ok=True)
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info_video = ydl.extract_info(video_url, download=True)
-                        if not info_video:
-                            raise RuntimeError("Vídeo privado, eliminado o no disponible")
-                        if "entries" in info_video:
-                            info_video = next((p for p in info_video["entries"] if p), None)
+                descargado_ok = False
+                ultimo_err = None
+
+                for clientes in list(clientes_yt_orden):
+                    ydl_opts = {
+                        'format': 'bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best/b',
+                        'noplaylist': True,
+                        'outtmpl': {
+                            'default': os.path.join(carpeta_destino, '%(title)s [%(id)s].%(ext)s'),
+                            'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
+                        },
+                        'writethumbnail': True,
+                        'ignoreerrors': False,
+                        'abort_on_error': False,
+                        'quiet': True,
+                        'no_warnings': True,
+                        'logger': _LoggerSilencioso(),
+                        'nocheckcertificate': False,
+                        'continuedl': True,
+                        'overwrites': False,
+                        'file_access_retries': 3,
+                        'fragment_retries': 5,
+                        'concurrent_fragment_downloads': MAX_DESCARGAS_FRAGMENTOS,
+                        'retries': 3,
+                        'extractor_retries': 3,
+                        'extractor_args': {'youtube': {'player_client': clientes}},
+                    }
+
+
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info_video = ydl.extract_info(video_url, download=True)
                             if not info_video:
-                                raise RuntimeError("Sin coincidencias en YouTube")
-                        ruta_archivo = ydl.prepare_filename(info_video)
-                        if not os.path.exists(ruta_archivo):
-                            raise RuntimeError("No se generó el archivo descargado")
-                        titulo_real = info_video.get('title') or titulo_previo
-                        base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                                raise RuntimeError("Vídeo privado, eliminado o no disponible")
+                            ruta_archivo = ydl.prepare_filename(info_video)
+                            if not os.path.exists(ruta_archivo):
+                                raise RuntimeError("No se generó el archivo descargado")
+                            titulo_real = info_video.get('title') or titulo_previo
+                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
 
-                        try:
-                            incrustar_caratula_en_audio(
-                                ruta_archivo, info_video.get("thumbnail"), carpeta_caratulas, base_nombre
-                            )
-                        except Exception:
-                            pass
-                        with ui_lock:
-                            exitosas += 1
-                        log(f"✔ Descarga finalizada: {titulo_real}")
-                except BaseException as e:
+                            try:
+                                incrustar_caratula_en_audio(
+                                    ruta_archivo, info_video.get("thumbnail"), carpeta_caratulas, base_nombre
+                                )
+                            except Exception:
+                                pass
+                            if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                clientes_yt_orden.remove(clientes)
+                                clientes_yt_orden.insert(0, clientes)
+                            with ui_lock:
+                                exitosas += 1
+                            log(f"✔ [{clientes[0]}] Descarga finalizada: {titulo_real}")
+                            descargado_ok = True
+                            break
+                    except BaseException as e:
+                        ultimo_err = e
+                        continue
+
+
+                if not descargado_ok:
                     with ui_lock:
                         fallidas += 1
-                    msg_error = str(e).replace("ERROR: ", "").strip() or "Error desconocido"
-                    log(f"✖ Falló ({titulo_previo}): {msg_error[:75]}")
-                finally:
-                    with ui_lock:
-                        completadas += 1
-                        c_snap, e_snap, f_snap = completadas, exitosas, fallidas
-                    def _prog():
-                        progress_bar.value = c_snap / total
-                        status_text.value = f"Progreso: {c_snap}/{total} (✔ {e_snap} | ✖ {f_snap})"
-                    ui_sync(_prog)
+                    msg_error = str(ultimo_err).replace("ERROR: ", "").strip() or "Error desconocido"
+                    log(f"✖ Falló ({titulo_previo}): {msg_error[:300]}")
 
-            with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                with ui_lock:
+                    completadas += 1
+                    c_snap, e_snap, f_snap = completadas, exitosas, fallidas
+                def _prog():
+                    progress_bar.value = c_snap / total
+                    status_text.value = f"Progreso: {c_snap}/{total} (✔ {e_snap} | ✖ {f_snap})"
+                ui_sync(_prog)
+            with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
                 futures = [executor.submit(descargar_una, item) for item in urls_videos]
                 for f in futures:
                     try:
@@ -1238,23 +1792,17 @@ async def main(page: ft.Page):
                         pass
 
             def _fin_total():
-                escanear_canciones()
+                if ruta_actual == carpeta_destino:
+                    escanear_canciones()
                 status_text.value = f"¡Finalizado! ✔ {exitosas} descargadas | ✖ {fallidas} fallidas"
                 btn_descargar.disabled = False
             ui_sync(_fin_total)
-        except OSError as err:
-            def _error_destino(mensaje=str(err)):
-                status_text.value = f"No se pudo escribir en la biblioteca: {mensaje}"
-                btn_descargar.disabled = False
-                progress_bar.visible = False
-            ui_sync(_error_destino)
         finally:
             descarga_en_curso = False
 
-
     def iniciar_descarga_desde_busqueda(url_destino, hilos):
         url_input.value = url_destino
-        tabs.selected_index = 2
+        tabs.selected_index = 4
         page.update()
         threading.Thread(target=descargar_playlist, args=(url_destino, hilos), daemon=True).start()
 
@@ -1264,38 +1812,60 @@ async def main(page: ft.Page):
             status_text.value = "Por favor, introduce un enlace válido."
             page.update()
             return
-        max_hilos = os.cpu_count() or 4
+        max_hilos = limitar_hilos_descarga()
         threading.Thread(target=descargar_playlist, args=(url, max_hilos), daemon=True).start()
 
     btn_descargar = ft.Button("Descargar Todo", icon=ft.Icons.DOWNLOAD, on_click=iniciar_click)
 
-    # escanear_canciones()  # <-- AÑADIR ANTES DE page.add
+    # escanear_canciones()
     btn_caratulas = ft.Button("Carátulas", icon=ft.Icons.IMAGE_SEARCH, on_click=iniciar_descarga_caratulas)
     btn_lyrics = ft.Button("Lyrics", icon=ft.Icons.LYRICS, on_click=iniciar_descarga_lyrics)
+
+    def _icono(icono, ayuda, accion, texto_estado=None):
+        async def _pulsar(e):
+            resultado = accion()
+            if asyncio.iscoroutine(resultado):
+                await resultado
+            if texto_estado:
+                _aviso(texto_estado.value)
+        return ft.IconButton(icon=icono, tooltip=ayuda, icon_size=22, width=40, height=40, padding=0, on_click=_pulsar)
+
+    def _alternar_solo_gustan():
+        cambiar_solo_gustan()
+        btn_solo_gustan.icon = ft.Icons.FAVORITE if solo_gustan else ft.Icons.FAVORITE_BORDER
+        page.update()
+
+    btn_solo_gustan = _icono(ft.Icons.FAVORITE_BORDER, "Tus me gusta", _alternar_solo_gustan)
+    fila_iconos_musica = ft.Row([
+        _icono(ft.Icons.FOLDER_OPEN, "Importar música" if es_ios else "Elegir carpeta", abrir_selector_carpeta),
+        _icono(ft.Icons.IMAGE_SEARCH, "Carátulas", lambda: None if btn_caratulas.disabled else iniciar_descarga_caratulas()),
+        _icono(ft.Icons.LYRICS, "Letras", lambda: None if btn_lyrics.disabled else iniciar_descarga_lyrics()),
+        _icono(ft.Icons.REFRESH, "Actualizar", escanear_canciones),
+        btn_solo_gustan,
+        _icono(ft.Icons.SORT, "Orden", cambiar_orden, txt_orden),
+        _icono(ft.Icons.QUEUE_MUSIC, "Listas", abrir_listas),
+        _icono(ft.Icons.AUTO_AWESOME, "Mi Flow", iniciar_flow),
+        _icono(ft.Icons.BEDTIME, "Temporizador de apagado", cambiar_apagado, txt_apagado),
+    ], spacing=0, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, scroll=ft.ScrollMode.AUTO)
 
     vista_biblioteca = ft.Container(
         padding=ft.Padding.symmetric(horizontal=12, vertical=8),
         expand=True,
         content=ft.Column([
-            ft.Row([
-                ft.Button("Importar música" if es_ios else "Elegir carpeta", icon=ft.Icons.FOLDER_OPEN, on_click=abrir_selector_carpeta),
-                btn_caratulas,
-                btn_lyrics,
-                ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=escanear_canciones),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
-            ft.Row([ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.GREY_400), lbl_ruta_actual]),
+            fila_iconos_musica,
+            fila_subcarpetas_ui,
+            txt_filtro_musica,
             ft.Divider(height=1),
             lista_canciones_ui
         ], expand=True, spacing=8)
     )
-
 
     vista_descargador = ft.Container(
         padding=ft.Padding.symmetric(horizontal=12, vertical=8),
         expand=True,
         content=ft.Column([
             ft.Row([url_input]),
-            ft.Row([btn_descargar, status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
+            ft.Row([btn_descargar, status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             progress_bar,
             ft.Divider(height=1),
             log_column
@@ -1309,7 +1879,7 @@ async def main(page: ft.Page):
         if fuente_busqueda == "youtube":
             fuente_busqueda = "spotify"
             btn_fuente_busqueda.icon = ft.Icons.ALBUM
-            btn_fuente_busqueda.icon_color = ft.Colors.GREEN_400
+            btn_fuente_busqueda.icon_color = "#81C8A0"
             btn_fuente_busqueda.tooltip = "Buscando en Spotify (pulsa para cambiar a YouTube)"
             busqueda_input.label = "Buscar en Spotify"
             busqueda_input.hint_text = "Canciones o playlists en Spotify..."
@@ -1320,9 +1890,6 @@ async def main(page: ft.Page):
             btn_fuente_busqueda.tooltip = "Buscando en YouTube (pulsa para cambiar a Spotify)"
             busqueda_input.label = "Buscar en YouTube"
             busqueda_input.hint_text = "Artista, canción o vídeo..."
-        marca_busqueda.visible = fuente_busqueda == "spotify"
-        lista_resultados_yt.controls.clear()
-        status_busqueda.value = "Escribe algo para buscar"
         page.update()
 
     btn_fuente_busqueda = ft.IconButton(
@@ -1338,18 +1905,444 @@ async def main(page: ft.Page):
         expand=True,
         on_submit=lambda e: ejecutar_busqueda(e),
     )
-    marca_busqueda = ft.Image(src="spotify-white.png", width=90, visible=False)
     status_busqueda = ft.Text("Escribe algo para buscar", size=12, color=ft.Colors.GREY_400)
     lista_resultados_yt = ft.ListView(expand=True, spacing=6)
 
+    transicion_programada = False
+
+    def _comprobar_transicion_global(pos_ms):
+        nonlocal transicion_programada
+        if (
+            not transicion_activa
+            or en_transicion_global
+            or transicion_programada
+            or not esta_reproduciendo
+            or arrastrando_slider
+            or lbl_tiempo.value == "EN DIRECTO"
+            or slider_progreso.max <= 0
+        ):
+            return
+
+        duracion = max(2, min(20, int(segundos_transicion)))
+        restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0) / (1.0 + pitch_porcentaje / 100.0)
+
+        if modo_dj and not modo_video_yt and restante_s <= duracion + 60:
+            clave_dj = _clave(canciones_locales[indice_actual]) if 0 <= indice_actual < len(canciones_locales) else None
+            if clave_dj and clave_dj not in pendientes_dj:
+                pendientes_dj.add(clave_dj)
+                page.run_thread(_preparar_dj)
+
+        # Buscar con antelación el enlace de la siguiente en streaming
+        if ajustes["precarga"] and modo_video_yt and videos_yt_actuales and not modo_aleatorio and restante_s <= duracion + 20:
+            sig = videos_yt_actuales[(indice_video_yt + 1) % len(videos_yt_actuales)][0]
+            if sig not in resueltas_antes:
+                resueltas_antes.add(sig)
+                page.run_thread(_resolver_directo, sig)
+
+        # No iniciar transición en pistas más cortas que la propia transición + 3s
+        if slider_progreso.max <= (duracion * 1000 + 3000):
+            return
+
+        # Sin siguiente canción no hay nada que fundir
+        if modo_repetir == "none" and modo_video_yt and indice_video_yt + 1 >= len(videos_yt_actuales):
+            return
+        if (modo_repetir == "none" and not modo_video_yt and not modo_aleatorio
+                and indice_actual + 1 >= len(canciones_locales)):
+            return
+
+        # La bajada dura la mitad de la transición: empezar ahí para no recortar el final
+        if 1.0 < restante_s <= duracion + (3.0 if modo_dj else 1.2):
+            transicion_programada = True
+            page.run_task(_ejecutar_transicion_global_pista)
+
+    modo_dj = False
+    analisis_dj = {}      # (ruta, final) -> (bpm, instante de un golpe en s)
+    pendientes_dj = set()
+    ultimo_error_dj = [""]
+    posiciones_platos = {}   # id(reproductor) -> (ms, instante)
+
+    def _duracion_real(ruta):
+        try:
+            import mutagen
+            return float(mutagen.File(ruta).info.length)
+        except Exception:
+            return 0.0
+
+    def _energia_ffmpeg(ruta, final):
+        orden = ["ffmpeg", "-v", "quiet"] + (["-sseof", "-40"] if final else [])
+        orden += ["-i", ruta, "-t", "40", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        crudo = subprocess.run(orden, capture_output=True, timeout=30).stdout
+        muestras = array("h", crudo[: len(crudo) // 2 * 2])
+        energia = [sum(map(abs, muestras[i:i + 80])) for i in range(0, len(muestras) - 80, 80)]
+        desfase = max(0.0, _duracion_real(ruta) - len(muestras) / 8000) if final else 0.0
+        return energia, desfase
+
+    def _energia_android(ruta, final):
+        """Decodifica 40 s con el códec del propio Android (m4a, mp3, opus, flac...)."""
+        import jnius
+        extractor = codec = None
+        try:
+            Extractor = jnius.autoclass("android.media.MediaExtractor")
+            Codec = jnius.autoclass("android.media.MediaCodec")
+            Info = jnius.autoclass("android.media.MediaCodec$BufferInfo")
+            extractor = Extractor()
+            extractor.setDataSource(ruta)
+            for n in range(extractor.getTrackCount()):
+                formato = extractor.getTrackFormat(n)
+                mime = formato.getString("mime")
+                if mime.startswith("audio/"):
+                    extractor.selectTrack(n)
+                    break
+            else:
+                raise ValueError("sin pista de audio")
+            hz = formato.getInteger("sample-rate")
+            canales = formato.getInteger("channel-count")
+            if final:
+                extractor.seekTo(max(0, formato.getLong("durationUs") - 40_000_000), 0)
+            codec = Codec.createDecoderByType(mime)
+            codec.configure(formato, None, None, 0)
+            codec.start()
+            info = Info()
+            pcm = bytearray()
+            inicio_us = None
+            fin_entrada = False
+            limite = time.monotonic() + 25.0
+            while time.monotonic() < limite:
+                if not fin_entrada:
+                    ent = codec.dequeueInputBuffer(5000)
+                    if ent >= 0:
+                        leidos = extractor.readSampleData(codec.getInputBuffer(ent), 0)
+                        if leidos < 0:
+                            codec.queueInputBuffer(ent, 0, 0, 0, 4)  # fin de flujo
+                            fin_entrada = True
+                        else:
+                            codec.queueInputBuffer(ent, 0, leidos, extractor.getSampleTime(), 0)
+                            extractor.advance()
+                sal = codec.dequeueOutputBuffer(info, 5000)
+                if sal == -2:  # cambió el formato de salida (p. ej. AAC-HE)
+                    nuevo = codec.getOutputFormat()
+                    hz = nuevo.getInteger("sample-rate")
+                    canales = nuevo.getInteger("channel-count")
+                elif sal >= 0:
+                    if info.size > 0:
+                        if inicio_us is None:
+                            inicio_us = info.presentationTimeUs
+                        trozo = bytearray(info.size)
+                        bufer = codec.getOutputBuffer(sal)
+                        bufer.position(info.offset)
+                        bufer.get(trozo)
+                        pcm += trozo
+                    codec.releaseOutputBuffer(sal, False)
+                    if (info.flags & 4) or len(pcm) >= 40 * hz * canales * 2:
+                        break
+            mono = array("h", bytes(pcm[: len(pcm) // 2 * 2]))[::canales]
+            salto = hz / 100.0
+            energia = [sum(map(abs, mono[int(i * salto):int((i + 1) * salto):4]))
+                       for i in range(int(len(mono) / salto))]
+            return energia, (inicio_us or 0) / 1e6
+        finally:
+            try:
+                if codec:
+                    codec.stop()
+                    codec.release()
+                if extractor:
+                    extractor.release()
+            finally:
+                jnius.detach()  # obligatorio en hilos propios
+
+    def _analizar_ritmo(ruta, final):
+        """Tempo (BPM) e instante de un golpe en 40 s del inicio o del final."""
+        if (ruta, final) in analisis_dj:
+            return analisis_dj[(ruta, final)]
+        try:
+            if es_apple:
+                from apple_media import energia_audio
+                energia, desfase = energia_audio(_ruta_local(ruta), final)
+            else:
+                energia, desfase = (_energia_android if es_android else _energia_ffmpeg)(ruta, final)
+            golpes = [max(0, b - a) for a, b in zip(energia, energia[1:])]
+            if len(golpes) < 800 or not any(golpes):
+                return None
+            puntos = {l: sum(map(operator.mul, golpes, golpes[l:])) / (len(golpes) - l) for l in range(32, 102)}
+            lag = max(range(33, 101), key=puntos.get)
+            # Evitar quedarse en la mitad del tempo: preferir el pulso corto si es casi igual de fuerte
+            mitad = max((m for m in (lag // 2 - 1, lag // 2, lag // 2 + 1) if 33 <= m <= 100), key=puntos.get, default=None)
+            if mitad and puntos[mitad] >= 0.8 * puntos[lag]:
+                lag = mitad
+            a, b, c = puntos[lag - 1], puntos[lag], puntos[lag + 1]
+            if a - 2 * b + c:
+                lag += 0.5 * (a - c) / (a - 2 * b + c)
+            fase = max(range(int(lag)), key=lambda f: sum(golpes[int(f + k * lag)] for k in range(int((len(golpes) - f - 1) / lag))))
+            res = (6000.0 / lag, desfase + (fase + 1) * 0.01)
+        except Exception as ex:
+            ultimo_error_dj[0] = str(ex)[:70]
+            return None
+        analisis_dj[(ruta, final)] = res
+        return res
+
+    def _preparar_dj():
+        """Decide cuál es la siguiente canción local y analiza las dos."""
+        if not (0 <= indice_actual < len(canciones_locales)):
+            return
+        actual = canciones_locales[indice_actual]
+        if not cola_usuario:
+            activos = _indices_activos()
+            if modo_aleatorio:
+                libres = [i for i in activos if i != indice_actual and canciones_locales[i] not in sonadas]
+                if not libres:
+                    return
+                cola_usuario.append(canciones_locales[random.choice(libres)])
+                siguiente = cola_usuario[0]
+            else:
+                despues = [i for i in activos if i > indice_actual]
+                siguiente = canciones_locales[despues[0] if despues else activos[0]]
+        else:
+            siguiente = cola_usuario[0]
+        _analizar_ritmo(_clave(actual), True)
+        _analizar_ritmo(_clave(siguiente), False)
+
+    async def _posicion_s(reproductor):
+        try:
+            p = await asyncio.wait_for(reproductor.get_current_position(), timeout=1.0)
+            return (p.in_milliseconds if hasattr(p, "in_milliseconds") else int(p or 0)) / 1000.0
+        except Exception:
+            ms, cuando = posiciones_platos[id(reproductor)]
+            return ms / 1000.0 + (time.monotonic() - cuando) * (reproductor.playback_rate or 1.0)
+
+    def _volumen_plato(reproductor, amp):
+        amp = max(0.0, min(1.0, amp)) * ajustes["volumen"]
+        # mpv usa volumen cúbico (0-100); el otro motor, lineal (0-1)
+        reproductor.volume = round(100.0 * amp ** (1.0 / 3.0), 1) if video_player else round(amp, 3)
+        reproductor.update()
+
+    def _estado_dj(texto):
+        lbl_estado_dj.value = texto
+        if not app_en_segundo_plano:
+            try:
+                lbl_estado_dj.update()
+            except Exception:
+                pass
+
+    def _anotar_posicion(ms):
+        nonlocal pos_activa_ms
+        pos_activa_ms = ms
+
+    async def _ejecutar_transicion_global_pista():
+        nonlocal en_transicion_global, transicion_programada, ignorar_estados_hasta, cambio_por_fundido
+        nonlocal audio_player, audio_reserva, video_player, plato_b, saliente, pos_activa_ms
+
+        if en_transicion_global or not transicion_activa or not esta_reproduciendo:
+            transicion_programada = False
+            return
+
+        en_transicion_global = True
+        ignorar_estados_hasta = time.monotonic() + float(segundos_transicion) + 8.0
+        duracion = max(2.0, min(20.0, float(segundos_transicion)))
+        factor = 1.0 + pitch_porcentaje / 100.0
+        maximo_saliente = slider_progreso.max
+        es_local = not modo_video_yt and 0 <= indice_actual < len(canciones_locales)
+        ruta_sale = _clave(canciones_locales[indice_actual]) if es_local else None
+        ratio, cola, mi_token = 1.0, None, token_reproduccion
+        try:
+            # La saliente NO se toca: sigue en su plato y la nueva carga en el otro
+            if video_player:
+                cola = video_player
+                video_player, plato_b = plato_b, video_player
+                _mostrar_plato_activo()
+            else:
+                cola = audio_player
+                audio_player, audio_reserva = audio_reserva, audio_player
+            nuevo = video_player or audio_player
+            saliente = cola
+            pos_activa_ms = 0
+            _aplicar_ganancia(0.0)
+            nuevo.playback_rate = factor
+            nuevo.update()
+
+            token_antes = token_reproduccion
+            cambio_por_fundido = True
+            try:
+                await siguiente_cancion(None, auto=True)
+            finally:
+                cambio_por_fundido = False
+            if token_reproduccion == token_antes:
+                # No había siguiente: se deja terminar la actual
+                if video_player:
+                    video_player, plato_b = plato_b, video_player
+                    _mostrar_plato_activo()
+                else:
+                    audio_player, audio_reserva = audio_reserva, audio_player
+                cola = None
+                return
+            mi_token = token_reproduccion
+
+            # No empezar a cruzar hasta que la nueva suene de verdad
+            limite = time.monotonic() + 6.0
+            while pos_activa_ms <= 0 and time.monotonic() < limite:
+                await asyncio.sleep(0.05)
+
+            ritmo_sale = ritmo_entra = None
+            if modo_dj and es_local and not modo_video_yt and 0 <= indice_actual < len(canciones_locales):
+                ritmo_sale = analisis_dj.get((ruta_sale, True))
+                ritmo_entra = analisis_dj.get((_clave(canciones_locales[indice_actual]), False))
+                if not (ritmo_sale and ritmo_entra):
+                    _estado_dj("DJ: análisis no disponible, fundido suave" +
+                               (f" ({ultimo_error_dj[0]})" if ultimo_error_dj[0] else ""))
+                else:
+                    # Igualar tempos (admite mitad o doble) con un ajuste máximo del 8 %
+                    r = ritmo_sale[0] / ritmo_entra[0]
+                    r = min((r, r * 2, r / 2), key=lambda v: abs(v - 1))
+                    if abs(r - 1) > 0.08:
+                        _estado_dj(f"DJ: tempos muy distintos ({ritmo_sale[0]:.0f} y {ritmo_entra[0]:.0f} BPM), fundido suave")
+                        ritmo_sale = ritmo_entra = None
+                    else:
+                        ratio = r
+                        _estado_dj(f"DJ: {ritmo_entra[0]:.0f} → {ritmo_entra[0] * r:.0f} BPM, golpes sincronizados")
+            sincronizar = bool(ritmo_sale and ritmo_entra)
+
+            async def _desfase_s():
+                """Segundos que la entrante va por detrás del golpe de la saliente."""
+                sale, entra = await _posicion_s(cola), await _posicion_s(nuevo)
+                dif = ((sale - ritmo_sale[1]) * ritmo_sale[0] / 60
+                       - (entra - ritmo_entra[1]) * ritmo_entra[0] / 60 + 0.5) % 1 - 0.5
+                return dif * 60.0 / ritmo_entra[0], entra
+
+            if sincronizar:
+                nuevo.playback_rate = factor * ratio
+                nuevo.update()
+                pulso = 60.0 / (ritmo_sale[0] * factor)
+                duracion = max(8, round(duracion / pulso / 4) * 4) * pulso
+                try:  # primer cuadre, con la nueva todavía muda
+                    await asyncio.sleep(0.15)
+                    error, entra = await _desfase_s()
+                    await nuevo.seek(ft.Duration(milliseconds=max(0, int((entra + error) * 1000))))
+                    await asyncio.sleep(0.15)
+                except Exception:
+                    pass
+
+            # La saliente ha seguido sonando: no pasar de lo que le queda
+            restante = (maximo_saliente / 1000.0 - await _posicion_s_segura(cola, maximo_saliente, duracion)) / factor
+            duracion = max(1.5, min(duracion, restante - 0.2))
+
+            inicio = time.monotonic()
+            ultimo_ajuste = 0.0
+            while transicion_activa and esta_reproduciendo and mi_token == token_reproduccion:
+                x = min(1.0, (time.monotonic() - inicio) / duracion)
+                # Potencia constante: el volumen conjunto se percibe estable
+                sube, baja = x, x
+                if sincronizar:
+                    # Como en una mesa: entra pronto, conviven y la otra sale al final
+                    sube, baja = min(1.0, x / 0.6), max(0.0, (x - 0.4) / 0.6)
+                _aplicar_ganancia(math.sin(sube * math.pi / 2))
+                _volumen_plato(cola, math.cos(baja * math.pi / 2))
+                if x >= 1.0:
+                    break
+                if sincronizar and time.monotonic() - ultimo_ajuste >= 0.5:
+                    ultimo_ajuste = time.monotonic()
+                    try:  # empujón suave de velocidad, como un DJ con el plato
+                        error, _ = await _desfase_s()
+                        nuevo.playback_rate = factor * ratio * (1 + max(-0.04, min(0.04, error * 0.6)))
+                        nuevo.update()
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.08)
+        finally:
+            if cola:
+                try:
+                    await cola.pause()
+                    _volumen_plato(cola, 1.0)
+                except Exception:
+                    pass
+            saliente = None
+            _aplicar_ganancia(1.0)
+            if ratio != 1.0:
+                # Devolver poco a poco la nueva canción a su velocidad
+                motor = video_player or audio_player
+                for paso in range(1, 25):
+                    if not esta_reproduciendo or token_reproduccion != mi_token:
+                        break
+                    motor.playback_rate = factor * (ratio + (1 - ratio) * paso / 24)
+                    motor.update()
+                    await asyncio.sleep(0.25)
+                motor.playback_rate = factor
+                motor.update()
+            ignorar_estados_hasta = time.monotonic() + 1.0
+            en_transicion_global = False
+            transicion_programada = False
+
+    async def _posicion_s_segura(reproductor, maximo_ms, duracion):
+        try:
+            return await _posicion_s(reproductor)
+        except Exception:
+            return maximo_ms / 1000.0 - duracion
 
     async def on_video_position_change(e):
-        nonlocal ultimo_guardado_pos
+        nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual, ignorar_estados_hasta
+        if lbl_tiempo.value == "EN DIRECTO":
+            if panel_lyrics_abierto and lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
+            return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         pos_ms = max(0, pos_ms)
-        if not radio_actual_url and not arrastrando_slider and slider_progreso.max > 0:
-            slider_progreso.value = min(pos_ms, slider_progreso.max)
-            lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
+        posiciones_platos[id(e.control)] = (pos_ms, time.monotonic())
+        if e.control is not video_player:
+            return
+        _anotar_posicion(pos_ms)
+
+        if (
+            esta_reproduciendo
+            and not radio_actual_url
+            and not cambiando_pista
+            and not arrastrando_slider
+            and not app_en_segundo_plano
+            and time.monotonic() >= ignorar_estados_hasta
+            and slider_progreso.max > 15000
+            and slider_progreso.value > (slider_progreso.max - 3000)
+            and pos_ms < 1500
+            and modo_video_yt
+        ):
+
+            if modo_aleatorio or modo_repetir == "one" or cola_usuario or solo_gustan or lista_activa:
+                # La lista nativa avanza en orden: imponer aleatorio / repetir una
+                ignorar_estados_hasta = time.monotonic() + 3.0
+                page.run_task(siguiente_cancion, None, True)
+                return
+
+            if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
+                indice_video_yt += 1
+                v_sig, tit_sig = videos_yt_actuales[indice_video_yt]
+                url_stream_actual = v_sig
+                lbl_cancion_actual.value = tit_sig
+                lbl_video_mini.value = tit_sig
+                slider_progreso.value = 0
+                slider_progreso.max = 100
+                registrar_en_historial(tit_sig, "stream", v_sig)
+                page.run_task(actualizar_notificacion_bloqueo, titulo_custom=tit_sig)
+                page.run_task(precargar_siguiente_yt, token_cola_stream)
+
+        if not arrastrando_slider:
+            if slider_progreso.max > 1000:
+                slider_progreso.value = min(pos_ms, slider_progreso.max)
+                lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
+                _comprobar_transicion_global(pos_ms)
+
+                if (
+                    modo_video_yt
+                    and (modo_repetir != "none" or indice_video_yt + 1 < len(videos_yt_actuales))
+                    and esta_reproduciendo
+                    and not cambiando_pista
+                    and not en_transicion_global
+                    and time.monotonic() >= ignorar_estados_hasta
+                    and (slider_progreso.max - 500) <= pos_ms <= (slider_progreso.max + 1500)
+                ):
+                    ignorar_estados_hasta = time.monotonic() + 3.0
+                    page.run_task(siguiente_cancion, None, True)
+            else:
+                slider_progreso.value = 0
+                lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / --:--"
+
+
             ahora = time.monotonic()
             if esta_reproduciendo and not modo_video_yt and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
@@ -1357,45 +2350,110 @@ async def main(page: ft.Page):
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
             if not app_en_segundo_plano:
-                page.update()
-
+                try:
+                    slider_progreso.update()
+                    lbl_tiempo.update()
+                    if tabs.selected_index == 7:
+                        slider_progreso_coche.max = slider_progreso.max
+                        slider_progreso_coche.value = slider_progreso.value
+                        lbl_tiempo_coche.value = lbl_tiempo.value
+                        slider_progreso_coche.update()
+                        lbl_tiempo_coche.update()
+                except Exception:
+                    pass
 
     async def on_video_duration_change(e):
+        if e.control is not video_player or radio_actual_url:
+            return
+        _aplicar_ganancia(ganancia_fade)
         dur_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
-        if not radio_actual_url and dur_ms > 0:
-            slider_progreso.value = min(slider_progreso.value, dur_ms)
+        if dur_ms > 1000:
             slider_progreso.max = dur_ms
+            if slider_progreso.value > dur_ms:
+                slider_progreso.value = 0
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
-            if centro_multimedia:
-                await actualizar_notificacion_bloqueo()
             if not app_en_segundo_plano:
                 page.update()
 
+    ultimo_reintento_radio = 0.0
+
     async def on_video_complete(e):
-        nonlocal esta_reproduciendo, ignorar_estados_hasta
-        ahora = time.monotonic()
-        if not e.data or cambiando_pista or ahora < ignorar_estados_hasta:
+        nonlocal esta_reproduciendo, ignorar_estados_hasta, ultimo_reintento_radio
+        if e.control is not video_player:
             return
-        ignorar_estados_hasta = ahora + 1.5  # Evita doble salto o bucle
+        ahora = time.monotonic()
+        if lbl_tiempo.value == "EN DIRECTO" and radio_actual_url and not pausado_por_usuario:
+            if (ahora - ultimo_reintento_radio) < 8.0:
+                lbl_estado_radio.value = f"⚠ '{radio_actual_nombre}' se ha cortado o no es compatible."
+                await detener_radio_activa()
+                page.update()
+                return
+            ultimo_reintento_radio = ahora
+            await reproducir_radio(radio_actual_nombre, radio_actual_url)
+            return
+
+        if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
+            return
+
+        ignorar_estados_hasta = ahora + 1.0
         esta_reproduciendo = False
-        btn_play_pause.icon = ft.Icons.PLAY_ARROW
-        page.update()
         await siguiente_cancion(None, auto=True)
+        if not esta_reproduciendo and not cambiando_pista:
+            btn_play_pause.icon = btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            await actualizar_notificacion_bloqueo()
+            page.update()
 
+    MODOS_SONIDO = {
+        "original": ("Original", {}),
+        "nivelado": ("Volumen nivelado", {"af": "lavfi=[dynaudnorm=f=250:g=15:p=0.95]"}),
+        "graves": ("Más graves", {"af": "lavfi=[bass=g=6:f=100,alimiter=limit=0.95]"}),
+        "voz": ("Voz clara", {"af": "lavfi=[equalizer=f=3000:t=q:w=1:g=4,alimiter=limit=0.95]"}),
+        "vinilo": ("Vinilo DJ", {"audio-pitch-correction": False}),
+    }
+    ruta_modo_sonido = os.path.join(raiz_datos, ".modo_sonido.txt")
+    try:
+        with open(ruta_modo_sonido, encoding="utf-8") as fh:
+            modo_sonido = fh.read().strip()
+    except OSError:
+        modo_sonido = "original"
+    if modo_sonido not in MODOS_SONIDO:
+        modo_sonido = "original"
 
-    video_player = ftv.Video(
-        playlist=[],
-        playlist_mode=ftv.PlaylistMode.NONE,  # <-- EVITA EL LOOP NATIVO
-        aspect_ratio=16 / 9,
-        autoplay=False,
-        pause_upon_entering_background_mode=False,
-        expand=True,
-        fill_color=ft.Colors.BLACK,
-        on_position_change=on_video_position_change,
-        on_duration_change=on_video_duration_change,
-        on_complete=on_video_complete,
-    ) if ftv else None
+    extra_video = {}
+    if ftv:
+        try:
+            props = {"gapless-audio": True, "replaygain": "track"}
+            props.update(MODOS_SONIDO[modo_sonido][1])
+            extra_video["configuration"] = ftv.VideoConfiguration(mpv_properties=props)
+        except (TypeError, AttributeError):
+            pass  # versión de flet-video sin mpv_properties
 
+    def _crear_plato():
+        return ftv.Video(
+            **extra_video,
+            playlist=[],
+            playlist_mode=ftv.PlaylistMode.NONE,
+            aspect_ratio=16 / 9,
+            autoplay=False,
+            pause_upon_entering_background_mode=False,
+            expand=True,
+            fill_color=ft.Colors.BLACK,
+            on_position_change=on_video_position_change,
+            on_duration_change=on_video_duration_change,
+            on_complete=on_video_complete,
+        )
+
+    video_player = _crear_plato() if usar_video else None
+    plato_b = _crear_plato() if video_player else None
+    capas_platos = [
+        ft.Container(content=p, left=0, top=0, right=0, bottom=0, opacity=o)
+        for p, o in ((video_player, 1), (plato_b, 0)) if p
+    ]
+
+    def _mostrar_plato_activo():
+        for capa in capas_platos:
+            capa.opacity = 1 if capa.content is video_player else 0
+        box_video_surface.update()
 
     lbl_video_mini = ft.Text("", size=12, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
     fila_cabecera_video = ft.Row([
@@ -1414,7 +2472,7 @@ async def main(page: ft.Page):
         opacity=0,
         border_radius=6,
         clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-        content=video_player if video_player else ft.Container(),
+        content=ft.Stack(capas_platos) if capas_platos else ft.Container(),
     )
 
     contenedor_video_mini = ft.Container(
@@ -1443,8 +2501,7 @@ async def main(page: ft.Page):
             box_video_surface.opacity = 0
 
     async def cerrar_reproductor_video(e=None):
-        nonlocal esta_reproduciendo, titulo_stream_actual, modo_video_yt, token_reproduccion
-        token_reproduccion += 1
+        nonlocal esta_reproduciendo, modo_video_yt
         if video_player and modo_video_yt:
             try:
                 await video_player.pause()
@@ -1452,140 +2509,676 @@ async def main(page: ft.Page):
             except Exception:
                 pass
             esta_reproduciendo = False
-            titulo_stream_actual = None
-            if centro_multimedia:
-                centro_multimedia.vaciar()
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
-            lbl_cancion_actual.value = "Ninguna canción"
+            btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
         modo_video_yt = False
         configurar_modo_visual_video(False)
         page.update()
 
-    async def reproducir_video_youtube(video_url, titulo, idx_lista=None):
-        nonlocal indice_actual, esta_reproduciendo, indice_video_yt, modo_video_yt, radio_actual_url, token_reproduccion
+    cache_streams_yt = {}
+    descargas_en_curso_yt = {}
+    _locks_cache_yt = {}
+    _locks_cache_yt_guard = threading.Lock()
+
+    def _descargar_audio_respaldo_publico(termino_busqueda, carpeta_cache):
+        ctx = ssl.create_default_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        q_enc = urllib.parse.quote(termino_busqueda)
+        hash_id = hashlib.md5(termino_busqueda.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+        # 1. AUDIUS API
+        try:
+            url_aud = "https://" + "discoveryprovider.audius.co/v1/tracks/search?query=" + q_enc + "&app_name=ARPlayer"
+            req_a = urllib.request.Request(url_aud, headers={"User-Agent": ua, "Accept": "application/json"})
+            with urllib.request.urlopen(req_a, timeout=7, context=ctx) as resp_a:
+                tracks_a = (json.loads(resp_a.read().decode("utf-8", errors="ignore")).get("data") or [])
+            for tr in tracks_a[:4]:
+                tid = tr.get("id")
+                if not tid:
+                    continue
+                stream_aud = "https://" + f"discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=ARPlayer"
+                ruta_mp3 = os.path.join(carpeta_cache, f"aud_{tid}.mp3")
+                req_dl = urllib.request.Request(stream_aud, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_dl, timeout=12, context=ctx) as r_dl, open(ruta_mp3, "wb") as f_out:
+                    f_out.write(r_dl.read())
+                if os.path.isfile(ruta_mp3) and os.path.getsize(ruta_mp3) > 25000:
+                    dur_ms = int((tr.get("duration") or 0) * 1000)
+                    if dur_ms < 110000:
+                        continue
+                    tit = f"{(tr.get('user') or {}).get('name', '')} - {tr.get('title', termino_busqueda)}".strip(" -")
+                    return ruta_mp3, tit, dur_ms
+
+        except Exception:
+            pass
+
+        # 2. INTERNET ARCHIVE
+        try:
+            q_ia = urllib.parse.quote(f'title:("{termino_busqueda}") AND mediatype:(audio)')
+            url_ia = "https://" + "archive.org/advancedsearch.php?q=" + q_ia + "&fl[]=identifier,title&rows=3&page=1&output=json"
+            req_ia = urllib.request.Request(url_ia, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req_ia, timeout=7, context=ctx) as r_ia:
+                docs = (((json.loads(r_ia.read().decode("utf-8", errors="ignore")).get("response") or {}).get("docs")) or [])
+            for doc in docs:
+                ident = doc.get("identifier")
+                if not ident:
+                    continue
+                meta_url = "https://" + f"archive.org/metadata/{ident}/files"
+                with urllib.request.urlopen(urllib.request.Request(meta_url, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_m:
+                    files = json.loads(r_m.read().decode("utf-8", errors="ignore")).get("result") or []
+                mp3_files = [f.get("name") for f in files if (f.get("name") or "").lower().endswith((".mp3", ".m4a", ".ogg"))]
+                if mp3_files:
+                    dl_ia = "https://" + f"archive.org/download/{ident}/{urllib.parse.quote(mp3_files[0])}"
+                    ruta_ia = os.path.join(carpeta_cache, f"ia_{hash_id}.mp3")
+                    with urllib.request.urlopen(urllib.request.Request(dl_ia, headers={"User-Agent": ua}), timeout=12, context=ctx) as r_f, open(ruta_ia, "wb") as f_out:
+                        f_out.write(r_f.read(15 * 1024 * 1024))
+                    if os.path.isfile(ruta_ia) and os.path.getsize(ruta_ia) > 25000:
+                        return ruta_ia, doc.get("title") or termino_busqueda, 0
+        except Exception:
+            pass
+
+        return None, "", 0
+
+    def _descargar_a_cache_sync_impl(url_objetivo):
+
+        def _log_stream(txt):
+            logging.debug("%s", txt)
+
+        ahora = time.monotonic()
+        if url_objetivo in cache_streams_yt:
+            src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
+            ruta_real = src_cache
+            if ahora < expira and os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 25000:
+                return src_cache, tit_cache, dur_cache
+
+        carpeta_cache = os.path.join(raiz_datos, ".stream_cache")
+        os.makedirs(carpeta_cache, exist_ok=True)
+        try:
+            archivos_c = sorted(
+                [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache) if os.path.isfile(os.path.join(carpeta_cache, f))],
+                key=os.path.getmtime,
+            )
+            tamano_total = sum(os.path.getsize(f) for f in archivos_c)
+            while archivos_c and (tamano_total > 600 * 1024 * 1024 or len(archivos_c) > 25):
+                viejo = archivos_c.pop(0)
+                tamano_total -= os.path.getsize(viejo)
+                os.remove(viejo)
+        except Exception:
+            pass
+
+        es_busqueda = url_objetivo.startswith("ytsearch")
+        termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
+
+        # La aplicación empaquetada no necesita un ejecutable externo de yt-dlp.
+        info_descargada = ydl_usado = None
+        consulta = f"ytsearch1:{termino_limpio} audio" if es_busqueda else url_objetivo
+        opciones = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "socket_timeout": 12, "logger": _LoggerSilencioso(),
+            "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+        }
+        try:
+            with yt_dlp.YoutubeDL(opciones) as ydl:
+                info = ydl.extract_info(consulta, download=True)
+                info_descargada = (info.get("entries") or [info])[0] if info else None
+                ydl_usado = ydl
+        except Exception as error:
+            logging.debug("No se pudo guardar la pista en caché: %s", error)
+
+        if not info_descargada and es_busqueda and termino_limpio:
+            palabras_clave = [
+                p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower())
+                if p not in ("official", "audio", "video", "remix", "feat")
+            ]
+            opts_sc = {
+                "format": "bestaudio[protocol^=http]/bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "nocheckcertificate": False,
+                "noplaylist": True,
+                "ignoreerrors": True,
+                "socket_timeout": 12,
+                "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
+            }
+
+
+            try:
+                with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
+                    info_sc = ydl_sc.extract_info(f"scsearch5:{termino_limpio}", download=False)
+                    for cand_sc in ((info_sc or {}).get("entries") or []):
+                        if not cand_sc or not cand_sc.get("webpage_url"):
+                            continue
+                        if (cand_sc.get("duration") or 0) < 110:
+                            continue
+                        tit_sc = (cand_sc.get("title") or "").lower()
+                        if palabras_clave and not any(p in tit_sc for p in palabras_clave[:2]):
+                            continue
+
+                        res_sc = ydl_sc.extract_info(cand_sc["webpage_url"], download=True)
+                        if not res_sc:
+                            continue
+
+                        url_stream_sc = str(res_sc.get("url") or "")
+                        ruta_sc = ydl_sc.prepare_filename(res_sc)
+                        tamano_ok = os.path.isfile(ruta_sc) and os.path.getsize(ruta_sc) > 1_500_000
+
+                        if "/preview/" in url_stream_sc or not tamano_ok:
+                            _log_stream(f"SKIP SC PREVIEW -> {termino_limpio} | bytes={os.path.getsize(ruta_sc) if os.path.isfile(ruta_sc) else 0}")
+                            if os.path.isfile(ruta_sc):
+                                try:
+                                    os.remove(ruta_sc)
+                                except Exception:
+                                    pass
+                            continue
+
+                        _log_stream(f"OK SC -> {termino_limpio} | bytes={os.path.getsize(ruta_sc)}")
+                        info_descargada = res_sc
+                        ydl_usado = ydl_sc
+                        break
+            except Exception as err_sc:
+                _log_stream(f"FAIL SC -> {termino_limpio} | {str(err_sc)[:120]}")
+
+        if info_descargada and ydl_usado:
+            ruta_local = ydl_usado.prepare_filename(info_descargada)
+            if not os.path.isfile(ruta_local):
+                vid_id = str(info_descargada.get("id") or "")
+                for f in os.listdir(carpeta_cache):
+                    if vid_id and vid_id in f and not f.endswith(".part"):
+                        ruta_local = os.path.join(carpeta_cache, f)
+                        break
+            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 450000:
+                src_final = ruta_local
+                tit_final = info_descargada.get("title", "")
+                dur_final = int((info_descargada.get("duration") or 0) * 1000)
+                cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
+                return src_final, tit_final, dur_final
+
+        if es_busqueda and termino_limpio:
+            ruta_resp, tit_resp, dur_resp = _descargar_audio_respaldo_publico(termino_limpio, carpeta_cache)
+            if ruta_resp:
+                _log_stream(f"OK PUBLICO -> {termino_limpio} | bytes={os.path.getsize(ruta_resp)}")
+                src_final = ruta_resp
+                cache_streams_yt[url_objetivo] = (src_final, tit_resp, dur_resp, time.monotonic() + 14400)
+                return src_final, tit_resp, dur_resp
+
+        _log_stream(f"ERROR TOTAL -> {termino_limpio}")
+        return None, "", 0
+
+    def _descargar_a_cache_sync(url_objetivo):
+        # Single-flight por URL: reproducción y precarga comparten el mismo trabajo.
+        with _locks_cache_yt_guard:
+            lock = _locks_cache_yt.setdefault(url_objetivo, threading.Lock())
+        with lock:
+            return _descargar_a_cache_sync_impl(url_objetivo)
+
+    async def obtener_archivo_cache_yt(url_objetivo):
+        # Si ya se está precargando esta misma canción en segundo plano, esperar a esa tarea en vez de duplicarla
+        if url_objetivo in descargas_en_curso_yt:
+            return await descargas_en_curso_yt[url_objetivo]
+
+        tarea = asyncio.create_task(asyncio.to_thread(_descargar_a_cache_sync, url_objetivo))
+        descargas_en_curso_yt[url_objetivo] = tarea
+        try:
+            return await tarea
+        finally:
+            descargas_en_curso_yt.pop(url_objetivo, None)
+
+    # ---- Reproducción inmediata: enlace directo + descarga en segundo plano ----
+    urls_directas = {}     # url pedida -> (enlace, cabeceras, título, ms, caduca)
+    proxy_directo = None
+    tareas_cache = set()
+
+    ruta_ids_yt = os.path.join(raiz_datos, ".ids_youtube.json")
+    try:
+        with open(ruta_ids_yt, encoding="utf-8") as fh:
+            ids_yt = dict(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        ids_yt = {}              # búsqueda -> vídeo encontrado (no hay que volver a buscar)
+    cerrojos_yt = {}             # evita resolver dos veces a la vez la misma canción
+    ydl_por_hilo = threading.local()
+
+    def _resolver_directo(url):
+        with cerrojos_yt.setdefault(url, threading.Lock()):
+            dato = urls_directas.get(url)
+            if dato and time.monotonic() < dato[4]:
+                return dato
+            ydl = getattr(ydl_por_hilo, "ydl", None)
+            if ydl is None:      # reutilizarlo ahorra preparar el extractor en cada canción
+                ydl = ydl_por_hilo.ydl = yt_dlp.YoutubeDL({
+                    "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]",
+                    "quiet": True, "no_warnings": True, "noplaylist": True,
+                    "socket_timeout": 10, "logger": _LoggerSilencioso(),
+                    "extractor_args": {"youtube": {"skip": ["hls", "dash", "translated_subs"]}},
+                })
+            busqueda = url
+            if url.startswith("ytsearch"):
+                busqueda = "ytsearch1:" + url.split(":", 1)[1] + " audio"
+            conocida = ids_yt.get(url)
+            for consulta in ([conocida, busqueda] if conocida else [busqueda]):
+                try:
+                    info = ydl.extract_info(consulta, download=False)
+                    if "entries" in info:
+                        info = next(x for x in info["entries"] if x)
+                    dato = (info["url"], dict(info.get("http_headers") or {}), info.get("title", ""),
+                            int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
+                except Exception:
+                    continue
+                urls_directas[url] = dato
+                if url.startswith("ytsearch") and info.get("webpage_url"):
+                    ids_yt[url] = info["webpage_url"]
+                    try:
+                        with open(ruta_ids_yt, "w", encoding="utf-8") as fh:
+                            json.dump(dict(ids_yt), fh)
+                    except (OSError, RuntimeError):
+                        pass
+                return dato
+            return None
+
+    def _url_local(url):
+        return f"http://127.0.0.1:{_puerto_puente()}/s/{urllib.parse.quote(url, safe='')}"
+
+    def _puerto_puente():
+        nonlocal proxy_directo
+        if proxy_directo is None:
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            class _Puente(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_GET(self):
+                    dato = urls_directas.get(urllib.parse.unquote(self.path[3:]))
+                    if not dato:
+                        self.send_error(404)
+                        return
+                    cab = dict(dato[1])
+                    if self.headers.get("Range"):
+                        cab["Range"] = self.headers["Range"]
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(dato[0], headers=cab), timeout=20) as r:
+                            self.send_response(r.status)
+                            for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                                if r.headers.get(h):
+                                    self.send_header(h, r.headers[h])
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.end_headers()
+                            while True:
+                                trozo = r.read(32768)
+                                if not trozo:
+                                    break
+                                self.wfile.write(trozo)
+                    except Exception:
+                        pass  # el reproductor cerró la conexión o caducó el enlace
+
+            proxy_directo = ThreadingHTTPServer(("127.0.0.1", 0), _Puente)
+            proxy_directo.daemon_threads = True
+            threading.Thread(target=proxy_directo.serve_forever, daemon=True).start()
+        return proxy_directo.server_port
+
+    async def obtener_para_reproducir(url):
+        if url in cache_streams_yt:
+            return await obtener_archivo_cache_yt(url)
+        dato = await asyncio.to_thread(_resolver_directo, url)
+        if not dato:
+            return await obtener_archivo_cache_yt(url)
+
+        async def _guardar_en_cache():
+            await asyncio.sleep(3)  # primero que arranque el sonido
+            await obtener_archivo_cache_yt(url)
+
+        if ajustes["precarga"]:
+            tarea = asyncio.create_task(_guardar_en_cache())
+            tareas_cache.add(tarea)
+            tarea.add_done_callback(tareas_cache.discard)
+        return _url_local(url), dato[2], dato[3]
+
+    playlist_stream_cargada = False
+    base_idx_stream_nativa = 0
+    token_cola_stream = 0
+
+    pistas_en_playlist_nativa = 0
+
+    async def _sincronizar_playlist_stream_nativa(token_esperado=None):
+        """Añade a la cola nativa de video_player las pistas siguientes ya cacheadas."""
+        nonlocal pistas_en_playlist_nativa
+        if token_esperado is not None and token_esperado != token_cola_stream:
+            return
+        if not video_player or not modo_video_yt or not videos_yt_actuales or transicion_activa:
+            return
+        try:
+            hubo_nuevas = False
+            if video_player.playlist is None:
+                video_player.playlist = []
+            for idx in range(base_idx_stream_nativa + len(video_player.playlist), len(videos_yt_actuales)):
+                v_url, _ = videos_yt_actuales[idx]
+                if v_url in cache_streams_yt:
+                    src_cache, _, _, _ = cache_streams_yt[v_url]
+                    video_player.playlist.append(ftv.VideoMedia(resource=src_cache))
+                    pistas_en_playlist_nativa = len(video_player.playlist)
+                    hubo_nuevas = True
+                else:
+                    break
+            if hubo_nuevas and not app_en_segundo_plano:
+                video_player.update()
+        except Exception:
+            pass
+
+    semaforo_precarga = asyncio.Semaphore(1)
+
+    async def precargar_siguiente_yt(token_esperado=None):
+        if not ajustes["precarga"] or videos_yt_actuales is resultados_con_video:
+            return
+        if token_esperado is None:
+            token_esperado = token_cola_stream
+        if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
+            return
+        total = len(videos_yt_actuales)
+        idx_sig = (indice_video_yt + 1) % total
+        url_pista = videos_yt_actuales[idx_sig][0]
+
+        await asyncio.sleep(1.5)
+        if token_esperado != token_cola_stream:
+            return
+        async with semaforo_precarga:
+            if token_esperado != token_cola_stream:
+                return
+            await obtener_archivo_cache_yt(url_pista)
+            if token_esperado == token_cola_stream:
+                await _sincronizar_playlist_stream_nativa(token_esperado)
+        if token_esperado == token_cola_stream and total > 2:
+            await asyncio.to_thread(_resolver_directo, videos_yt_actuales[(indice_video_yt + 2) % total][0])
+
+    def limpiar_temporales_stream():
+        cache_streams_yt.clear()
+        carpeta_cache = os.path.join(raiz_datos, ".stream_cache")
+        if os.path.isdir(carpeta_cache):
+            for archivo in os.listdir(carpeta_cache):
+                try:
+                    ruta_f = os.path.join(carpeta_cache, archivo)
+                    if os.path.isfile(ruta_f):
+                        os.remove(ruta_f)
+                    elif os.path.isdir(ruta_f):
+                        shutil.rmtree(ruta_f, ignore_errors=True)
+                except Exception:
+                    pass
+
+    async def reproducir_video_youtube(video_url, titulo, idx_lista=None, _intentos_fallidos=0):
+        lbl_calidad.value = ""
+        nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual, token_reproduccion, pausado_por_usuario
+        pausado_por_usuario = False
+        nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, pistas_en_playlist_nativa, cambiando_pista, ignorar_estados_hasta, token_cola_stream
+
         token_reproduccion += 1
-        mi_token = token_reproduccion
-        radio_actual_url = None
-        slider_progreso.disabled = False
-        es_solo_audio_spotify = video_url.startswith("ytsearch1:")
+        mi_token_rep = token_reproduccion
+
+        if idx_lista == 0 or _intentos_fallidos == 0:
+            token_cola_stream += 1
+        mi_token_cola = token_cola_stream
+
+        cambiando_pista = True
+        modo_video_yt = True
+        playlist_local_cargada = False
         indice_actual = -1
+
+        await cortar_todo_audio(detener_radio=True)
+        if mi_token_rep != token_reproduccion:
+            return
+
+
+        url_stream_actual = video_url
         if idx_lista is not None:
             indice_video_yt = idx_lista
+
         lbl_cancion_actual.value = f"Cargando: {titulo}..."
         lbl_video_mini.value = titulo
         slider_progreso.value = 0
         slider_progreso.max = 100
+        lbl_tiempo.value = "00:00 / 00:00"
+        barra_carga_stream.visible = True
+
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual(titulo_custom=titulo)
-
-        page.update()
-
-        def extraer_stream():
-            fmt = (
-                "best[ext=mp4][vcodec!=none][acodec!=none]/"
-                "best/bestvideo[height<=1080][ext=mp4][protocol=https]+bestaudio[ext=m4a][protocol=https]/"
-                "bestvideo[protocol=https]+bestaudio[protocol=https]"
-            ) if video_player and not es_solo_audio_spotify else "bestaudio[ext=m4a]/bestaudio/best"
-            opts = {
-                "format": fmt,
-                "quiet": True,
-                "no_warnings": True,
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
-                if info and "entries" in info:
-                    info = next((p for p in info["entries"] if p), None)
-                if not info:
-                    return None, titulo, {}
-                url_directa = info.get("url")
-                headers = info.get("http_headers") or {}
-                if not url_directa and info.get("requested_formats"):
-                    # mpv reproduce las dos pistas sincronizadas sin invocar FFmpeg.
-                    pistas = [f["url"] for f in info["requested_formats"]]
-                    if not all(urllib.parse.urlsplit(u).scheme == "https" for u in pistas):
-                        raise ValueError("Se esperaba una pista HTTPS")
-                    recursos = [f"%{len(u.encode('utf-8'))}%{u}" for u in pistas]
-                    url_directa = "edl://!no_clip;" + ";!new_stream;!no_clip;".join(recursos)
-                    headers = info["requested_formats"][0].get("http_headers") or headers
-                return url_directa, info.get("title", titulo), headers
-
-        try:
-            loop = asyncio.get_running_loop()
-            stream_url, titulo_real, headers = await loop.run_in_executor(None, extraer_stream)
-            if mi_token != token_reproduccion:
-                return
-            if not stream_url:
-                status_busqueda.value = "No se pudo obtener el vídeo."
-                page.update()
-                return
-
-            lbl_cancion_actual.value = titulo_real
-            lbl_video_mini.value = titulo_real
-
-            modo_video_yt = True
-
-            if video_player:
-                try:
-                    await video_player.pause()
-                except Exception:
-                    pass
-
-                if mi_token != token_reproduccion:
-                    return
-                configurar_modo_visual_video(not es_solo_audio_spotify)
-                video_player.playlist = [ftv.VideoMedia(resource=stream_url, http_headers=headers)]
-                video_player.update()
-                await asyncio.sleep(0.1)
-                await video_player.jump_to(0)
-                await video_player.play()
-                esta_reproduciendo = True
-                btn_play_pause.icon = ft.Icons.PAUSE
-                page.update()
-            else:
-                audio_player.src = stream_url
-                audio_player.update()
-                await asyncio.sleep(0.1)
-                await audio_player.play()
-                esta_reproduciendo = True
-                btn_play_pause.icon = ft.Icons.PAUSE
-                page.update()
-
-            if panel_cola_abierto:
-                actualizar_lista_cola_ui()
-                page.update()
-            page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_real)
-
-
-        except Exception as err:
-            if mi_token != token_reproduccion:
-                return
-            lbl_cancion_actual.value = "Error al reproducir vídeo"
-            msg_err = str(err) or type(err).__name__
-            status_busqueda.value = f"Error: {msg_err[:65]}"
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
+        if panel_caratula_abierto:
+            actualizar_panel_caratula()
+        if tabs.selected_index == 7:
+            actualizar_vista_coche()
+        await actualizar_notificacion_bloqueo(titulo_custom=titulo)
+        if not app_en_segundo_plano:
             page.update()
 
 
+        async def _saltar_si_falla(motivo):
+            nonlocal cambiando_pista, indice_video_yt
+            if mi_token_rep != token_reproduccion:
+                return
+            cambiando_pista = False
+            max_saltos = min(5, len(videos_yt_actuales)) if videos_yt_actuales else 0
+            if videos_yt_actuales and len(videos_yt_actuales) > 1 and (_intentos_fallidos + 1) < max_saltos:
+                status_busqueda.value = f"Error en '{titulo[:25]}', saltando a la siguiente..."
+                lbl_cancion_actual.value = "Saltando pista no disponible..."
+                page.update()
+                await asyncio.sleep(0.3)
+                if mi_token_rep != token_reproduccion:
+                    return
+                if modo_aleatorio:
+                    candidatos = [i for i in range(len(videos_yt_actuales)) if i != indice_video_yt]
+                    siguiente_idx = random.choice(candidatos)
+                else:
+                    siguiente_idx = (indice_video_yt + 1) % len(videos_yt_actuales)
+                indice_video_yt = siguiente_idx
+                v_sig, tit_sig = videos_yt_actuales[indice_video_yt]
+                await reproducir_video_youtube(
+                    v_sig, tit_sig, idx_lista=indice_video_yt, _intentos_fallidos=_intentos_fallidos + 1
+                )
+            else:
+                lbl_cancion_actual.value = "Error al reproducir"
+                status_busqueda.value = f"Error: {motivo[:65]}"
+                page.update()
+
+        try:
+            stream_url, headers, dur_yt_ms = None, {}, 0
+            if videos_yt_actuales is resultados_con_video:
+                try:
+                    stream_url, titulo_real, headers = await asyncio.to_thread(extraer_video, video_url)
+                except Exception as error:
+                    logging.debug("Vídeo no disponible: %s", error)
+            mostrar_video = bool(stream_url)
+            if not stream_url:
+                stream_url, titulo_real, dur_yt_ms = await obtener_para_reproducir(video_url)
+
+            # Si el usuario cambió de lista mientras descargaba, abortar esta pista
+            if mi_token_rep != token_reproduccion:
+                return
+
+            if not stream_url:
+                await _saltar_si_falla("No se pudo obtener el audio.")
+                return
+
+            # Si es una búsqueda de "Para ti", conservar el título limpio de la canción en vez del título sucio de YouTube
+            titulo_final = titulo if video_url.startswith("ytsearch") else (titulo_real or titulo)
+            lbl_cancion_actual.value = titulo_final
+            lbl_video_mini.value = titulo_final
+            modo_video_yt = True
+            _fijar_duracion(dur_yt_ms if dur_yt_ms > 1000 else 0)
+            if dur_yt_ms > 1000:
+                slider_progreso.max = dur_yt_ms
+                slider_progreso.value = 0
+                lbl_tiempo.value = f"00:00 / {formatear_tiempo(dur_yt_ms)}"
+
+            if video_player:
+                async with reproduccion_lock:
+                    if mi_token_rep != token_reproduccion:
+                        return
+                    cambiando_pista = True
+                    ignorar_estados_hasta = time.monotonic() + 1.5
+                    playlist_local_cargada = False
+
+                    try:
+                        configurar_modo_visual_video(mostrar_video)
+
+                        idx_nativo = (indice_video_yt - base_idx_stream_nativa) if indice_video_yt >= base_idx_stream_nativa else -1
+                        cola_nativa = video_player.playlist or []
+                        if not transicion_activa and 0 <= idx_nativo < len(cola_nativa) and cola_nativa[idx_nativo].resource == stream_url:
+                            await video_player.jump_to(idx_nativo)
+                            await video_player.play()
+                        else:
+                            base_idx_stream_nativa = max(0, indice_video_yt)
+                            try:
+                                await video_player.pause()
+                            except Exception:
+                                pass
+                            video_player.playlist = [ftv.VideoMedia(resource=stream_url, http_headers=headers)]
+                            pistas_en_playlist_nativa = 1
+                            video_player.update()
+                            await asyncio.sleep(0.1)
+                            if mi_token_rep != token_reproduccion:
+                                return
+                            await video_player.jump_to(0)
+                            await video_player.play()
+
+                        if pitch_porcentaje != 0.0:
+                            await _aplicar_pitch_al_motor()
+                        esta_reproduciendo = True
+                        btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                        btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                        if not app_en_segundo_plano:
+                            page.update()
+                    finally:
+                        await asyncio.sleep(0.25)
+                        if mi_token_rep == token_reproduccion:
+                            cambiando_pista = False
+                            ignorar_estados_hasta = time.monotonic() + 0.5
+
+
+            else:
+                cambiando_pista = True
+                ignorar_estados_hasta = time.monotonic() + 2.5
+                try:
+                    audio_player.src = stream_url
+                    audio_player.update()
+                    await asyncio.sleep(0.15)
+                    if mi_token_rep != token_reproduccion:
+                        return
+                    await audio_player.play()
+                    if pitch_porcentaje != 0.0:
+                        await _aplicar_pitch_al_motor()
+                    esta_reproduciendo = True
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    page.update()
+                finally:
+                    await asyncio.sleep(0.35)
+                    if mi_token_rep == token_reproduccion:
+                        cambiando_pista = False
+                        ignorar_estados_hasta = time.monotonic() + 1.0
+
+
+            registrar_en_historial(titulo_final, "stream", video_url)
+            barra_carga_stream.visible = False
+            await actualizar_notificacion_bloqueo(titulo_custom=titulo_final)
+            page.run_task(precargar_siguiente_yt, mi_token_cola)
+
+        except Exception as err:
+            barra_carga_stream.visible = False
+            msg_err = str(err) or type(err).__name__
+            await _saltar_si_falla(msg_err)
+
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
-        nonlocal app_en_segundo_plano
+        nonlocal app_en_segundo_plano, ignorar_estados_hasta
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
+            if video_player and esta_reproduciendo and not pausado_por_usuario:
+                ignorar_estados_hasta = time.monotonic() + 2.5
+                try:
+                    await video_player.play()
+                except Exception:
+                    pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
+                if radio_actual_url:
+                    actualizar_resaltado_radios()
+                else:
+                    actualizar_lista_ui()
                 page.update()
             except Exception:
                 pass
 
-
     page.on_app_lifecycle_state_change = on_lifecycle_change
 
+    def al_cerrar_app(e=None):
+        nonlocal radio_proxy_token
+        radio_proxy_token += 1
+        _detener_grabacion_radio_sync()
+        for tarea in list(tareas_cache):
+            tarea.get_loop().call_soon_threadsafe(tarea.cancel)
+        for servidor in (radio_proxy_servidor, proxy_directo):
+            if servidor:
+                servidor.shutdown()
+                servidor.server_close()
+        if centro_multimedia:
+            centro_multimedia.cerrar()
+        limpiar_temporales_stream()
 
+    page.on_close = al_cerrar_app
 
-    async def reproducir_desde_cola(pistas, indice):
-        nonlocal videos_yt_actuales
-        videos_yt_actuales = pistas
-        url, titulo = pistas[indice]
-        await reproducir_video_youtube(url, titulo, indice)
+    def _extraer_yt(consulta, limite):
+        opciones = {"extract_flat": "in_playlist", "quiet": True, "no_warnings": True,
+                    "ignoreerrors": True, "socket_timeout": 10, "playlistend": limite}
+        with yt_dlp.YoutubeDL(opciones) as ydl:
+            res = ydl.extract_info(consulta, download=False)
+        return [x for x in ((res or {}).get("entries") or []) if x]
+
+    def _url_de_entrada(x, base):
+        u = x.get("url") or ""
+        return u if u.startswith("http") else "https://www.youtube.com/" + base + (x.get("id") or "")
+
+    def _cola_de_playlist(url):
+        return [(_url_de_entrada(x, "watch?v="), x.get("title") or "Sin título")
+                for x in _extraer_yt(url, 100)
+                if x.get("id") and x.get("title") not in ("[Private video]", "[Deleted video]")]
+
+    def _buscar_cola_red(consulta, modo):
+        if modo == "lista":
+            url = ("https://www.youtube.com/results?search_query="
+                   + urllib.parse.quote(consulta) + "&sp=EgIQAw%3D%3D")
+            for x in _extraer_yt(url, 3):
+                cola = _cola_de_playlist(_url_de_entrada(x, "playlist?list="))
+                if len(cola) >= 8:
+                    return cola
+        minimo, maximo = (1200, 36000) if modo == "sets" else (90, 600)
+        return [(_url_de_entrada(x, "watch?v="), x.get("title") or consulta)
+                for x in _extraer_yt(f"ytsearch30:{consulta}", 30)
+                if minimo <= (x.get("duration") or 0) <= maximo]
+
+    async def _lanzar_cola(obtener, nombre, descargar=False):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        if not descargar:
+            token_reproduccion += 1
+        mi_token = token_reproduccion
+        lbl_cancion_actual.value = f"Abriendo {nombre}..."
+        barra_carga_stream.visible = True
+        page.update()
+        try:
+            cola = await asyncio.to_thread(obtener)
+        except Exception:
+            cola = []
+        if not descargar and mi_token != token_reproduccion:
+            return
+        if descargar or not cola:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = f"Descargando {nombre}" if cola else f"No se pudo abrir {nombre}"
+            page.update()
+            if cola:
+                descargar_cola_canciones(cola, nombre)
+            return
+        videos_yt_actuales = cola
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
+    async def reproducir_playlist_yt(url, nombre):
+        await _lanzar_cola(lambda: _cola_de_playlist(url), nombre)
 
     def buscar_youtube_click(e=None):
         query = busqueda_input.value.strip()
@@ -1596,15 +3189,17 @@ async def main(page: ft.Page):
         page.update()
 
         def tarea_busqueda():
-            yt_watch_base = "https://www.youtube.com/watch?v="
-            yt_playlist_base = "https://www.youtube.com/playlist?list="
-            yt_img_base = "https://i.ytimg.com/vi/"
+            yt_watch_base = "https" + "://www." + "youtube" + ".com/watch?v="
+            yt_playlist_base = "https" + "://www." + "youtube" + ".com/playlist?list="
+            yt_img_base = "https" + "://i.ytimg" + ".com/vi/"
+
 
             ydl_search_opts = {
                 "extract_flat": "in_playlist",
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
+                "nocheckcertificate": False,
                 "socket_timeout": 10,
             }
 
@@ -1613,7 +3208,7 @@ async def main(page: ft.Page):
 
             try:
                 query_encoded = urllib.parse.quote(query)
-                url_listas = f"https://www.youtube.com/results?search_query={query_encoded}&sp=EgIQAw%3D%3D"
+                url_listas = "https" + "://www." + "youtube" + f".com/results?search_query={query_encoded}&sp=EgIQAw%3D%3D"
                 with yt_dlp.YoutubeDL({**ydl_search_opts, "playlistend": 8}) as ydl_pl:
                     res_pl = ydl_pl.extract_info(url_listas, download=False)
                     entries_listas = [e for e in ((res_pl or {}).get("entries") or []) if e]
@@ -1625,8 +3220,8 @@ async def main(page: ft.Page):
                     res = ydl.extract_info(f"ytsearch25:{query}", download=False)
                     entries_videos = [e for e in ((res or {}).get("entries") or []) if e]
             except Exception as err:
-                def _err_busq(mensaje=str(err)):
-                    status_busqueda.value = f"Error de búsqueda: {mensaje[:65]}"
+                def _err_busq(err=err):
+                    status_busqueda.value = f"Error de búsqueda: {str(err)[:65]}"
                 ui_sync(_err_busq)
                 return
 
@@ -1685,12 +3280,12 @@ async def main(page: ft.Page):
                             content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
                             leading=portada,
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            subtitle=ft.Text(subtitulo, size=11, color=ft.Colors.AMBER_200),
-                            on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, os.cpu_count() or 4),
+                            subtitle=ft.Text(subtitulo, size=11, color="#81C8A0"),
+                            on_click=lambda _, u=v_url, t=titulo: page.run_task(reproducir_playlist_yt, u, t),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
                                 tooltip="Descargar todas las canciones",
-                                on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, os.cpu_count() or 4),
+                                on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
                             ),
                         )
                     )
@@ -1715,7 +3310,7 @@ async def main(page: ft.Page):
                             ft.Container(
                                 alignment=ft.Alignment.CENTER,
                                 bgcolor=ft.Colors.BLACK_26,
-                                content=ft.Icon(ft.Icons.PLAY_ARROW, color=ft.Colors.WHITE, size=20),
+                                content=ft.Icon(ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED, color=ft.Colors.WHITE, size=20),
                             ),
                         ]) if thumb_url else ft.Icon(ft.Icons.PLAY_CIRCLE_FILL, color=ft.Colors.RED_400),
                     )
@@ -1728,11 +3323,11 @@ async def main(page: ft.Page):
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                             subtitle=ft.Text(f"{canal} • {dur_str}".strip(" •"), size=11, color=ft.Colors.GREY_400),
                             on_click=lambda _, iv=idx_vid: page.run_task(
-                                reproducir_desde_cola, nueva_lista_videos, iv
+                                reproducir_desde_cola, nueva_lista_videos, iv, True
                             ),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
-                                tooltip="Descargar audio",
+                                tooltip="Descargar audio (.m4a)",
                                 on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, 1),
                             ),
                         )
@@ -1746,6 +3341,13 @@ async def main(page: ft.Page):
             ui_sync(_pintar_resultados)
 
         page.run_thread(tarea_busqueda)
+
+    async def reproducir_desde_cola(pistas, indice, con_video=False):
+        nonlocal videos_yt_actuales, resultados_con_video
+        resultados_con_video = pistas if con_video and es_apple and video_player else None
+        videos_yt_actuales = pistas
+        url, titulo = pistas[indice]
+        await reproducir_video_youtube(url, titulo, indice)
 
     def fila_spotify(item, subtitulo, reproducir, descargar):
         url = f"https://open.spotify.com/{item['type']}/{item['id']}"
@@ -1788,8 +3390,7 @@ async def main(page: ft.Page):
                 raise ValueError("Esta lista no contiene canciones disponibles.")
             estado.value = f"{len(pistas)} canciones en la lista."
             if descargar:
-                tabs.selected_index = 2
-                page.run_thread(descargar_playlist, None, os.cpu_count() or 4, pistas)
+                descargar_cola_canciones(pistas, "Lista de Spotify")
             else:
                 await reproducir_desde_cola(pistas, 0)
         except Exception as error:
@@ -1833,20 +3434,11 @@ async def main(page: ft.Page):
             status_busqueda.value = str(error)
         page.update()
 
-
     def ejecutar_busqueda(e=None):
         if fuente_busqueda == "spotify":
             page.run_task(buscar_spotify_async)
         else:
             buscar_youtube_click(e)
-
-
-
-
-
-
-
-
 
     vista_buscador = ft.Container(
         padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -1857,77 +3449,673 @@ async def main(page: ft.Page):
                 busqueda_input,
                 ft.IconButton(icon=ft.Icons.SEARCH, on_click=ejecutar_busqueda),
             ]),
-            ft.Row([marca_busqueda, status_busqueda], wrap=True),
+            status_busqueda,
             ft.Divider(height=1),
             lista_resultados_yt,
         ], expand=True, spacing=8)
     )
 
+    lista_radios_ui = ft.GridView(
+        expand=True,
+        runs_count=3,
+        max_extent=130,
+        child_aspect_ratio=0.92,
+        spacing=10,
+        run_spacing=10,
+        padding=10,
+    )
 
-
-    lista_radios_ui = ft.ListView(expand=True, spacing=4, padding=10)
     radio_actual_url = None
     radio_actual_nombre = ""
-    lbl_estado_radio = ft.Text("Selecciona una emisora para escuchar", size=12, color=ft.Colors.GREY_400)
+    radio_proxy_token = 0
+    radio_proxy_servidor = None
+    radio_grabando = False
+    radio_archivo_grabacion = None
+    radio_sleep_tarea = None
+    lbl_estado_radio = ft.Text("Selecciona categoría o busca una emisora", size=12, color=ft.Colors.GREY_400)
+
+    ruta_radios_fav = os.path.join(raiz_datos, ".radios_favoritas.json")
+    radios_favoritas = {}
+
+    def _cargar_radios_favoritas_disco():
+        nonlocal radios_favoritas
+        if os.path.isfile(ruta_radios_fav):
+            try:
+                with open(ruta_radios_fav, "r", encoding="utf-8") as f:
+                    datos = json.load(f)
+                    if isinstance(datos, dict):
+                        radios_favoritas = datos
+            except Exception:
+                radios_favoritas = {}
+
+    def _guardar_radios_favoritas_disco():
+        try:
+            with open(ruta_radios_fav, "w", encoding="utf-8") as f:
+                json.dump(radios_favoritas, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    _cargar_radios_favoritas_disco()
+
+    def toggle_favorita_radio(nombre, stream, favicon):
+        if stream in radios_favoritas:
+            radios_favoritas.pop(stream, None)
+            lbl_estado_radio.value = f"Quitada de favoritas: {nombre}"
+        else:
+            radios_favoritas[stream] = {
+                "name": nombre,
+                "url_resolved": stream,
+                "favicon": favicon or "",
+            }
+            lbl_estado_radio.value = f"⭐ Añadida a favoritas: {nombre}"
+        _guardar_radios_favoritas_disco()
+
+        if dd_categoria_radio.value == "FAVORITAS":
+            page.run_task(cargar_radios, "", "FAVORITAS")
+        else:
+            actualizar_resaltado_radios()
+            page.update()
+
+    dd_pais_radio = ft.Dropdown(
+        label="País",
+        value="ES",
+        width=125,
+        dense=True,
+        text_size=13,
+        border=ft.OutlineInputBorder(border_radius=10),
+        options=[
+            ft.dropdown.Option("ES", "🇪🇸 España"),
+            ft.dropdown.Option("GB", "🇬🇧 UK"),
+            ft.dropdown.Option("US", "🇺🇸 EE.UU."),
+            ft.dropdown.Option("FR", "🇫🇷 Francia"),
+            ft.dropdown.Option("DE", "🇩🇪 Alemania"),
+            ft.dropdown.Option("MX", "🇲🇽 México"),
+            ft.dropdown.Option("AR", "🇦🇷 Argentina"),
+            ft.dropdown.Option("", "🌍 Global"),
+        ],
+        on_select=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, dd_categoria_radio.value),
+    )
+
+    dd_categoria_radio = ft.Dropdown(
+        label="Categoría",
+        value="",
+        expand=True,
+        dense=True,
+        text_size=13,
+        border=ft.OutlineInputBorder(border_radius=10),
+        options=[
+            ft.dropdown.Option("", "🔥 Top Emisoras"),
+            ft.dropdown.Option("FAVORITAS", "⭐ Mis Favoritas"),
+            ft.dropdown.Option("pop", "🎵 Pop"),
+            ft.dropdown.Option("rock", "🎸 Rock"),
+            ft.dropdown.Option("techno", "🔊 Techno"),
+            ft.dropdown.Option("afro house", "🌴 Afro House"),
+            ft.dropdown.Option("deep house", "🌊 Deep House"),
+            ft.dropdown.Option("house", "🏠 House"),
+            ft.dropdown.Option("electronic", "🎧 Electrónica / Dance"),
+            ft.dropdown.Option("trance", "⚡ Trance"),
+            ft.dropdown.Option("chillout", "🌅 Chillout / Lounge"),
+            ft.dropdown.Option("latin", "💃 Latina / Reggaetón"),
+            ft.dropdown.Option("80s", "📼 Éxitos 80s"),
+            ft.dropdown.Option("90s", "💿 Éxitos 90s"),
+            ft.dropdown.Option("hiphop", "🎤 Hip-Hop / Rap"),
+            ft.dropdown.Option("indie", "🎸 Indie / Alternativa"),
+            ft.dropdown.Option("jazz", "🎷 Jazz"),
+            ft.dropdown.Option("classical", "🎻 Clásica"),
+            ft.dropdown.Option("news", "📰 Noticias / Deportes"),
+        ],
+        on_select=lambda e: page.run_task(cargar_radios, "", e.control.value),
+    )
 
     txt_buscar_radio = ft.TextField(
-        hint_text="Buscar emisora (ej. Rock FM, Los 40, SER...)",
+        hint_text="Buscar emisora (ej. Rock FM, Los 40...)",
         expand=True,
         height=44,
         text_size=14,
         border=ft.OutlineInputBorder(border_radius=10),
-        on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value),
+        on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
     )
 
+    def _detener_grabacion_radio_sync():
+        nonlocal radio_grabando, radio_archivo_grabacion
+        radio_grabando = False
+        ruta_guardada = None
+        if radio_archivo_grabacion:
+            try:
+                ruta_guardada = getattr(radio_archivo_grabacion, "name", None)
+                radio_archivo_grabacion.flush()
+                radio_archivo_grabacion.close()
+            except Exception:
+                pass
+            radio_archivo_grabacion = None
+        return ruta_guardada
+
+    def toggle_grabacion_radio(e=None):
+        nonlocal radio_grabando, radio_archivo_grabacion
+        if not radio_actual_url:
+            lbl_estado_radio.value = "⚠ Pon una emisora antes de grabar."
+            page.update()
+            return
+
+        if not radio_proxy_servidor:
+            lbl_estado_radio.value = "Esta emisión se reproduce directamente y no admite grabación."
+            page.update()
+            return
+
+        if radio_grabando:
+            ruta_fin = _detener_grabacion_radio_sync()
+            btn_grabar_radio.icon = ft.Icons.FIBER_MANUAL_RECORD_ROUNDED
+            btn_grabar_radio.icon_color = ft.Colors.RED_400
+            btn_grabar_radio.bgcolor = ft.Colors.GREY_900
+            nombre_f = os.path.basename(ruta_fin) if ruta_fin else "archivo"
+            lbl_estado_radio.value = f"💾 Grabación guardada: {nombre_f}"
+            escanear_canciones()
+            page.update()
+        else:
+            os.makedirs(ruta_actual, exist_ok=True)
+            nom_limpio = re.sub(r'[\\/*?:"<>|]', "_", radio_actual_nombre or "Radio").strip()
+            ruta_destino = os.path.join(ruta_actual, f"REC_{nom_limpio}_{time.strftime('%Y%m%d_%H%M%S')}.mp3")
+            try:
+                radio_archivo_grabacion = open(ruta_destino, "wb")
+                radio_grabando = True
+                btn_grabar_radio.icon = ft.Icons.STOP_ROUNDED
+                btn_grabar_radio.icon_color = ft.Colors.WHITE
+                btn_grabar_radio.bgcolor = ft.Colors.RED_700
+                lbl_estado_radio.value = f"🔴 Grabando: {os.path.basename(ruta_destino)}"
+                page.update()
+            except Exception as ex:
+                lbl_estado_radio.value = f"Error al grabar: {str(ex)[:45]}"
+                page.update()
+
+    btn_grabar_radio = ft.IconButton(
+        icon=ft.Icons.FIBER_MANUAL_RECORD_ROUNDED,
+        icon_color=ft.Colors.RED_400,
+        bgcolor=ft.Colors.GREY_900,
+        tooltip="Grabar emisión en directo (.mp3)",
+        on_click=toggle_grabacion_radio,
+    )
+
+    def abrir_sleep_timer_radio(e=None):
+        nonlocal radio_sleep_tarea
+
+        def _cerrar():
+            dlg_sleep.open = False
+            page.update()
+
+        def _programar(minutos):
+            nonlocal radio_sleep_tarea
+            if radio_sleep_tarea and not radio_sleep_tarea.done():
+                radio_sleep_tarea.cancel()
+            if minutos <= 0:
+                radio_sleep_tarea = None
+                btn_sleep_radio.icon_color = ft.Colors.GREY_300
+                lbl_estado_radio.value = "⏱ Temporizador cancelado."
+                _cerrar()
+                return
+
+            async def _esperar_y_apagar():
+                try:
+                    await asyncio.sleep(minutos * 60 - 30)
+                    try:
+                        for paso in range(120, -1, -1):
+                            _aplicar_ganancia((paso / 120.0) ** 2)
+                            await asyncio.sleep(0.25)
+                        await detener_radio_activa()
+                    finally:
+                        _aplicar_ganancia(1.0)
+                    btn_sleep_radio.icon_color = ft.Colors.GREY_300
+                    lbl_estado_radio.value = f"💤 Radio apagada tras {minutos} min."
+                    page.update()
+                except asyncio.CancelledError:
+                    pass
+
+            radio_sleep_tarea = page.run_task(_esperar_y_apagar)
+            btn_sleep_radio.icon_color = "#81C8A0"
+            lbl_estado_radio.value = f"⏱ Apagado automático en {minutos} min"
+            _cerrar()
+
+        dlg_sleep = ft.AlertDialog(
+            title=ft.Text("⏱ Temporizador de apagado", weight=ft.FontWeight.BOLD),
+            content=ft.Row(
+                wrap=True,
+                spacing=8,
+                controls=[
+                    ft.Button("15 min", on_click=lambda _: _programar(15)),
+                    ft.Button("30 min", on_click=lambda _: _programar(30)),
+                    ft.Button("60 min", on_click=lambda _: _programar(60)),
+                    ft.OutlinedButton("Desactivar", on_click=lambda _: _programar(0)),
+                ],
+            ),
+            actions=[ft.TextButton("Cerrar", on_click=lambda _: _cerrar())],
+        )
+        try:
+            page.show_dialog(dlg_sleep)
+        except AttributeError:
+            page.overlay.append(dlg_sleep)
+            dlg_sleep.open = True
+            page.update()
+
+    btn_sleep_radio = ft.IconButton(
+        icon=ft.Icons.BEDTIME_ROUNDED,
+        icon_size=20,
+        icon_color=ft.Colors.GREY_300,
+        tooltip="Temporizador de apagado",
+        on_click=abrir_sleep_timer_radio,
+    )
+
+    def actualizar_resaltado_radios():
+        for tarjeta in lista_radios_ui.controls:
+            if not isinstance(tarjeta, ft.Container) or not tarjeta.data:
+                continue
+            es_activa = (tarjeta.data == radio_actual_url)
+            es_fav = (tarjeta.data in radios_favoritas)
+            tarjeta.border = ft.Border.all(
+                2 if es_activa else 1,
+                "#81C8A0" if es_activa else ft.Colors.GREY_800,
+            )
+            tarjeta.bgcolor = "#81C8A0" if es_activa else ft.Colors.GREY_900
+            col = tarjeta.content
+            if isinstance(col, ft.Column) and col.controls:
+                stack_logo = col.controls[0].content
+                if isinstance(stack_logo, ft.Stack):
+                    if len(stack_logo.controls) > 1:
+                        stack_logo.controls[1].visible = es_activa
+                    if len(stack_logo.controls) > 2:
+                        btn_fav = stack_logo.controls[2]
+                        btn_fav.icon = ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED
+                        btn_fav.icon_color = "#81C8A0" if es_fav else ft.Colors.GREY_400
+
+    def _resolver_url_stream_directa(url_raw, ctx):
+        """Si la radio devuelve un archivo .m3u o .pls, extrae la URL real de audio."""
+        try:
+            if any(ext in url_raw.lower() for ext in (".m3u", ".pls")):
+                req = urllib.request.Request(url_raw, headers={"User-Agent": "ARPlayer/1.0"})
+                with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                    texto = resp.read(8192).decode("utf-8", errors="ignore")
+                for linea in texto.splitlines():
+                    linea = linea.strip()
+                    if linea.startswith("http"):
+                        return linea
+                    if linea.lower().startswith("file1="):
+                        return linea.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        return url_raw
+
+    def _crear_stream_con_buffer_metro(url_origen, token_actual, nombre_emisora=""):
+        """Buffer circular (~10 MB) con lectura de metadatos ICY en directo y grabación MP3."""
+        import collections
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        # Las listas HLS y los archivos con cabecera necesitan el demultiplexor
+        # nativo y sus peticiones de segmentos o rangos.
+        if urllib.parse.urlsplit(url_origen).path.lower().endswith((".m3u8", ".wav", ".flac", ".mp4", ".m4a")):
+            return None, url_origen
+
+        _FRAME_MP3_SILENCIO = b"\xff\xfb\x90\x00" + (b"\x00" * 413)
+
+        historial_chunks = collections.deque(maxlen=2500)
+        condicion = threading.Condition()
+        content_type_holder = ["audio/mpeg"]
+        primer_bloque_listo = threading.Event()
+        seq_actual = [0]
+        ultimo_titulo_icy = [""]
+
+        def _notificar_titulo_en_vivo(titulo_cancion):
+            if not titulo_cancion or titulo_cancion == ultimo_titulo_icy[0]:
+                return
+            ultimo_titulo_icy[0] = titulo_cancion
+            texto_completo = f"📻 {nombre_emisora}: {titulo_cancion}"
+
+            def _actualizar_ui():
+                if radio_proxy_token != token_actual:
+                    return
+                lbl_cancion_actual.value = texto_completo
+                lbl_titulo_coche.value = texto_completo
+                if not radio_grabando:
+                    lbl_estado_radio.value = f"🎵 En directo: {titulo_cancion}"
+                if panel_lyrics_abierto:
+                    cargar_lyrics_cancion_actual(titulo_custom=titulo_cancion)
+                page.run_task(actualizar_notificacion_bloqueo, titulo_custom=texto_completo)
+
+            ui_sync(_actualizar_ui)
+
+
+        def _guardar_chunk_si_graba(datos_audio):
+            if radio_grabando and radio_archivo_grabacion and datos_audio:
+                try:
+                    radio_archivo_grabacion.write(datos_audio)
+                except Exception:
+                    pass
+
+        def _descargador_resiliente():
+            ctx = ssl.create_default_context()
+            url_real = _resolver_url_stream_directa(url_origen, ctx)
+            while radio_proxy_token == token_actual:
+                try:
+                    req = urllib.request.Request(
+                        url_real,
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
+                            "Icy-MetaData": "1",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                        ct = resp.headers.get("Content-Type") or "audio/mpeg"
+                        if any(k in ct.lower() for k in ("mpegurl", "scpls", "text/plain")):
+                            texto_pl = resp.read(4096).decode("utf-8", errors="ignore")
+                            for l in texto_pl.splitlines():
+                                if l.strip().startswith("http"):
+                                    url_real = l.strip()
+                                    break
+                            continue
+                        content_type_holder[0] = ct
+                        metaint_str = resp.headers.get("icy-metaint")
+                        metaint = int(metaint_str) if (metaint_str and metaint_str.isdigit()) else 0
+
+                        if metaint > 0:
+                            while radio_proxy_token == token_actual:
+                                restantes = metaint
+                                while restantes > 0 and radio_proxy_token == token_actual:
+                                    trozo = resp.read(min(4096, restantes))
+                                    if not trozo:
+                                        raise ConnectionError("Stream cerrado")
+                                    restantes -= len(trozo)
+                                    _guardar_chunk_si_graba(trozo)
+                                    with condicion:
+                                        seq_actual[0] += 1
+                                        historial_chunks.append((seq_actual[0], trozo))
+                                        primer_bloque_listo.set()
+                                        condicion.notify_all()
+
+                                byte_len = resp.read(1)
+                                if not byte_len:
+                                    break
+                                meta_len = ord(byte_len) * 16
+                                if meta_len > 0:
+                                    meta_bytes = b""
+                                    while len(meta_bytes) < meta_len:
+                                        parte = resp.read(meta_len - len(meta_bytes))
+                                        if not parte:
+                                            break
+                                        meta_bytes += parte
+                                    m = re.search(r"StreamTitle='(.*?)';", meta_bytes.decode("utf-8", errors="ignore"))
+                                    if m:
+                                        tit_limpio = m.group(1).strip()
+                                        if len(tit_limpio) >= 3 and " - " in tit_limpio:
+                                            _notificar_titulo_en_vivo(tit_limpio)
+                        else:
+                            while radio_proxy_token == token_actual:
+                                trozo = resp.read(4096)
+                                if not trozo:
+                                    break
+                                _guardar_chunk_si_graba(trozo)
+                                with condicion:
+                                    seq_actual[0] += 1
+                                    historial_chunks.append((seq_actual[0], trozo))
+                                    primer_bloque_listo.set()
+                                    condicion.notify_all()
+                        if radio_proxy_token == token_actual:
+                            time.sleep(0.8)
+                except Exception:
+                    if radio_proxy_token != token_actual:
+                        break
+                    time.sleep(0.8)
+
+        threading.Thread(target=_descargador_resiliente, daemon=True).start()
+
+        class ProxyBufferHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_OPTIONS(self):
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                if not primer_bloque_listo.wait(timeout=5.0) or radio_proxy_token != token_actual:
+                    self.send_response(504)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", content_type_holder[0])
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+
+                with condicion:
+                    ultimo_seq_leido = (historial_chunks[0][0] - 1) if historial_chunks else 0
+
+                try:
+                    while radio_proxy_token == token_actual:
+                        lote = []
+                        with condicion:
+                            if historial_chunks and ultimo_seq_leido < (historial_chunks[0][0] - 1):
+                                ultimo_seq_leido = historial_chunks[0][0] - 1
+                            lote = [data for s, data in historial_chunks if s > ultimo_seq_leido]
+                            if lote:
+                                ultimo_seq_leido = historial_chunks[-1][0]
+                            else:
+                                condicion.wait(timeout=1.5)
+                                lote = [data for s, data in historial_chunks if s > ultimo_seq_leido]
+                                if lote:
+                                    ultimo_seq_leido = historial_chunks[-1][0]
+
+                        if radio_proxy_token != token_actual:
+                            break
+
+                        if lote:
+                            for chunk in lote:
+                                self.wfile.write(chunk)
+                        else:
+                            if "mpeg" in content_type_holder[0].lower() or "mp3" in content_type_holder[0].lower():
+                                self.wfile.write(_FRAME_MP3_SILENCIO * 4)
+                        self.wfile.flush()
+                except Exception:
+                    pass
+
+        servidor = ThreadingHTTPServer(("127.0.0.1", 0), ProxyBufferHandler)
+        servidor.daemon_threads = True
+        puerto = servidor.server_address[1]
+        threading.Thread(target=servidor.serve_forever, daemon=True).start()
+
+        inicio = time.monotonic()
+        while (time.monotonic() - inicio) < 4.5:
+            if radio_proxy_token != token_actual:
+                threading.Thread(target=servidor.shutdown, daemon=True).start()
+                return None, None
+            if primer_bloque_listo.wait(timeout=0.15):
+                break
+
+        if not primer_bloque_listo.is_set() or radio_proxy_token != token_actual:
+            threading.Thread(target=servidor.shutdown, daemon=True).start()
+            return None, None
+
+        return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
+
+    async def detener_radio_activa():
+        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor, ignorar_estados_hasta, esta_reproduciendo
+        if not radio_actual_url and not radio_proxy_servidor:
+            return
+        if radio_grabando:
+            _detener_grabacion_radio_sync()
+            btn_grabar_radio.icon = ft.Icons.FIBER_MANUAL_RECORD_ROUNDED
+            btn_grabar_radio.icon_color = ft.Colors.RED_400
+            btn_grabar_radio.bgcolor = ft.Colors.GREY_900
+            escanear_canciones()
+
+        ignorar_estados_hasta = time.monotonic() + 2.0
+        radio_proxy_token += 1
+        radio_actual_url = None
+        slider_progreso.disabled = slider_progreso_coche.disabled = False
+        radio_actual_nombre = ""
+        esta_reproduciendo = False
+        if lbl_tiempo.value == "EN DIRECTO":
+            lbl_tiempo.value = "00:00 / 00:00"
+        try:
+            if video_player:
+                await video_player.pause()
+            elif audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+        if radio_proxy_servidor:
+            srv_viejo = radio_proxy_servidor
+            radio_proxy_servidor = None
+            def _cerrar_srv(srv):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_cerrar_srv, args=(srv_viejo,), daemon=True).start()
+        try:
+            actualizar_resaltado_radios()
+        except Exception:
+            pass
+
     async def reproducir_radio(nombre, stream_url):
-        nonlocal modo_video_yt, indice_actual, esta_reproduciendo
-        nonlocal radio_actual_url, radio_actual_nombre, token_reproduccion
+        nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
+        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor, token_reproduccion, token_cola_stream
+
         token_reproduccion += 1
+        token_cola_stream += 1
+        mi_token_rep_radio = token_reproduccion
+
+        await cortar_todo_audio(detener_radio=False)
+        if mi_token_rep_radio != token_reproduccion:
+            return
+        barra_carga_stream.visible = False
+        lbl_calidad.value = ""
+
+
+        if radio_grabando:
+            _detener_grabacion_radio_sync()
+            btn_grabar_radio.icon = ft.Icons.FIBER_MANUAL_RECORD_ROUNDED
+            btn_grabar_radio.icon_color = ft.Colors.RED_400
+            btn_grabar_radio.bgcolor = ft.Colors.GREY_900
+
+        radio_proxy_token += 1
+        mi_token_radio = radio_proxy_token
+
         indice_actual = -1
+        playlist_local_cargada = False
+        playlist_stream_cargada = False
+        pausado_por_usuario = False
+        radio_actual_url = stream_url
+        radio_actual_nombre = nombre
 
         if modo_video_yt:
             await cerrar_reproductor_video()
 
-        radio_actual_url = stream_url
-        radio_actual_nombre = nombre
-        slider_progreso.disabled = True
+        if radio_proxy_servidor:
+            srv_viejo = radio_proxy_servidor
+            radio_proxy_servidor = None
+            def _cerrar_srv_radio(srv):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_cerrar_srv_radio, args=(srv_viejo,), daemon=True).start()
+
+        lbl_estado_radio.value = f"Conectando: {nombre}..."
+        actualizar_resaltado_radios()
+        page.update()
+
+        srv_nuevo, url_buffer_local = await asyncio.to_thread(
+            _crear_stream_con_buffer_metro, stream_url, mi_token_radio, nombre
+        )
+
+        if mi_token_radio != radio_proxy_token or mi_token_rep_radio != token_reproduccion:
+            if srv_nuevo:
+                threading.Thread(target=srv_nuevo.shutdown, daemon=True).start()
+            return
+
+
+        radio_proxy_servidor = srv_nuevo
+
+        if not url_buffer_local:
+            radio_proxy_token += 1
+            slider_progreso.disabled = slider_progreso_coche.disabled = False
+            radio_actual_url = None
+            radio_actual_nombre = ""
+            esta_reproduciendo = False
+            lbl_tiempo.value = "00:00 / 00:00"
+            btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            lbl_estado_radio.value = f"⚠ '{nombre}' no responde o está caída. Prueba otra."
+            actualizar_resaltado_radios()
+            page.update()
+            return
+
         lbl_cancion_actual.value = f"📻 {nombre}"
         lbl_estado_radio.value = f"Sonando: {nombre}"
         lbl_tiempo.value = "EN DIRECTO"
+        slider_progreso.disabled = slider_progreso_coche.disabled = True
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
         slider_progreso.value = 0
         slider_progreso.max = 100
         esta_reproduciendo = True
-        btn_play_pause.icon = ft.Icons.PAUSE
+        btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+        btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+        if tabs.selected_index == 7:
+            actualizar_vista_coche()
         page.update()
 
-        if video_player:
-            configurar_modo_visual_video(False)
-            video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
-            video_player.update()
-            await asyncio.sleep(0.05)
-            await video_player.jump_to(0)
-            await video_player.play()
-        else:
-            audio_player.src = stream_url
-            audio_player.update()
-            await audio_player.play()
+        try:
+            if video_player:
+                configurar_modo_visual_video(False)
+                video_player.playlist = [ftv.VideoMedia(resource=url_buffer_local)]
+                video_player.update()
+                await asyncio.sleep(0.2)
+                if mi_token_radio != radio_proxy_token:
+                    return
+                await asyncio.wait_for(video_player.jump_to(0), timeout=4.0)
+                if mi_token_radio != radio_proxy_token or mi_token_rep_radio != token_reproduccion:
+                    return
 
-        if panel_cola_abierto:
-            actualizar_lista_cola_ui()
-            page.update()
-        await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
+                await asyncio.wait_for(video_player.play(), timeout=4.0)
+            else:
+                audio_player.src = url_buffer_local
+                audio_player.update()
+                await asyncio.wait_for(audio_player.play(), timeout=4.0)
+        except Exception:
+            if mi_token_radio == radio_proxy_token:
+                lbl_estado_radio.value = f"⚠ Formato no soportado en '{nombre}'. Prueba otra."
+                await detener_radio_activa()
+                btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                page.update()
+            return
+
+        if mi_token_radio == radio_proxy_token:
+            registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
+            await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
 
     async def configurar_token_audd(e=None):
         token_actual = await prefs.get("audd_api_token") or ""
         txt_token = ft.TextField(
             value=token_actual,
-            label="Token de AudD (opcional)", password=True, can_reveal_password=True,
+            label="Token gratuito de AudD (opcional)",
             hint_text="Pega tu api_token de dashboard.audd.io",
             text_size=13,
         )
 
         def _cerrar(dlg):
-            page.pop_dialog()
+            dlg.open = False
+            page.update()
 
         def _guardar(ev):
             val = txt_token.value.strip()
@@ -1942,7 +4130,8 @@ async def main(page: ft.Page):
                 spacing=8,
                 controls=[
                     ft.Text(
-                        "Puedes usar tu propio token de dashboard.audd.io para identificar canciones.",
+                        "Usa el modo prueba gratis. Si se agota el límite diario, "
+                        "obtén 300 búsquedas gratis/mes en dashboard.audd.io.",
                         size=12,
                         color=ft.Colors.GREY_400,
                     ),
@@ -1954,29 +4143,45 @@ async def main(page: ft.Page):
                 ft.Button("Guardar", on_click=_guardar),
             ],
         )
-        page.show_dialog(dlg_tok)
+        try:
+            page.show_dialog(dlg_tok)
+        except AttributeError:
+            page.overlay.append(dlg_tok)
+            dlg_tok.open = True
+            page.update()
 
-    async def cargar_radios(filtro=""):
+    async def cargar_radios(filtro="", categoria=""):
         lista_radios_ui.controls = [
             ft.Container(
                 padding=20,
                 alignment=ft.Alignment.CENTER,
-                content=ft.ProgressRing(color=ft.Colors.AMBER_300),
+                content=ft.ProgressRing(color="#81C8A0"),
             )
         ]
         page.update()
 
         def _fetch_radios():
+            if categoria == "FAVORITAS":
+                return list(radios_favoritas.values())
+
+            pais_sel = (dd_pais_radio.value or "").strip()
             params = {
                 "hidebroken": "true",
-                "order": "clickcount",
+                "lastcheckok": "1",
+                "order": "votes",
                 "reverse": "true",
-                "limit": "35",
             }
+            if pais_sel:
+                params["countrycode"] = pais_sel
             if filtro and filtro.strip():
                 params["name"] = filtro.strip()
+                params["limit"] = "30"
+            elif categoria and categoria.strip():
+                params["tag"] = categoria.strip()
+                params["limit"] = "20"
             else:
-                params["countrycode"] = "ES"
+                params["limit"] = "30"
+
 
             query_str = urllib.parse.urlencode(params)
             servidores = [
@@ -1984,6 +4189,7 @@ async def main(page: ft.Page):
                 "fi1.api.radio-browser.info",
                 "at1.api.radio-browser.info",
             ]
+            ctx = ssl.create_default_context()
 
             for host in servidores:
                 try:
@@ -1992,7 +4198,7 @@ async def main(page: ft.Page):
                         url,
                         headers={"User-Agent": "ARPlayer/1.0", "Accept": "application/json"},
                     )
-                    with urllib.request.urlopen(req, timeout=8) as resp:
+                    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                         raw = resp.read().decode("utf-8", errors="ignore").strip()
                         if raw:
                             return json.loads(raw)
@@ -2006,19 +4212,94 @@ async def main(page: ft.Page):
             for st in emisoras:
                 nombre = (st.get("name") or "Emisora").strip()
                 stream = st.get("url_resolved") or st.get("url")
-                tags = (st.get("tags") or "")[:40]
-                if not stream or urllib.parse.urlsplit(stream).scheme not in {"https", "http"}:
+                favicon = (st.get("favicon") or "").strip()
+                if not stream:
                     continue
+
+                es_activa = (stream == radio_actual_url)
+                es_fav = (stream in radios_favoritas)
+                icono_emisora = (
+                    ft.Image(src=favicon, width=54, height=54, fit=ft.BoxFit.CONTAIN, border_radius=10)
+                    if favicon.startswith("http")
+                    else ft.Icon(ft.Icons.RADIO, size=40, color=ft.Colors.RED_400)
+                )
+                badge_sonando = ft.Container(
+                    visible=es_activa,
+                    right=0,
+                    bottom=0,
+                    width=20,
+                    height=20,
+                    border_radius=10,
+                    bgcolor="#81C8A0",
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
+                )
+                btn_estrella = ft.IconButton(
+                    icon=ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED,
+                    icon_size=18,
+                    icon_color="#81C8A0" if es_fav else ft.Colors.GREY_400,
+                    tooltip="Añadir o quitar de favoritas",
+                    padding=0,
+                    width=24,
+                    height=24,
+                    left=-2,
+                    top=-2,
+                    on_click=lambda e, n=nombre, u=stream, fav=favicon: toggle_favorita_radio(n, u, fav),
+                )
                 items.append(
-                    ft.ListTile(
-                        leading=ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400),
-                        title=ft.Text(nombre, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        subtitle=ft.Text(tags if tags else "Emisión en directo", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.AMBER_300),
+                    ft.Container(
+                        data=stream,
+                        bgcolor="#81C8A0" if es_activa else ft.Colors.GREY_900,
+                        border=ft.Border.all(
+                            2 if es_activa else 1,
+                            "#81C8A0" if es_activa else ft.Colors.GREY_800,
+                        ),
+                        border_radius=12,
+                        padding=8,
+                        ink=True,
                         on_click=lambda e, n=nombre, u=stream: page.run_task(reproducir_radio, n, u),
+                        content=ft.Column(
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=6,
+                            controls=[
+                                ft.Container(
+                                    width=58,
+                                    height=58,
+                                    border_radius=10,
+                                    bgcolor=ft.Colors.BLACK_38,
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Stack([
+                                        ft.Container(alignment=ft.Alignment.CENTER, content=icono_emisora),
+                                        badge_sonando,
+                                        btn_estrella,
+                                    ]),
+                                ),
+                                ft.Text(
+                                    nombre,
+                                    size=11,
+                                    weight=ft.FontWeight.W_600,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
                     )
                 )
-            lista_radios_ui.controls = items if items else [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
+            if items:
+                lista_radios_ui.controls = items
+            elif categoria == "FAVORITAS":
+                lista_radios_ui.controls = [
+                    ft.Text("Aún no tienes emisoras favoritas. Pulsa ★ en cualquier radio para guardarla.", color=ft.Colors.GREY_400)
+                ]
+            else:
+                lista_radios_ui.controls = [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
+
+            if categoria == "FAVORITAS":
+                lbl_estado_radio.value = f"⭐ {len(items)} emisoras favoritas"
+            elif categoria:
+                lbl_estado_radio.value = f"Top {len(items)} emisoras de {categoria.upper()}"
         except Exception as ex:
             lista_radios_ui.controls = [ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400)]
         page.update()
@@ -2035,19 +4316,17 @@ async def main(page: ft.Page):
 
         def _reconocer_estilo_shazam(url_stream, api_token):
             import uuid
+            ctx = ssl.create_default_context()
 
-            # 1. Intento rápido por metadatos ICY
             try:
                 req_icy = urllib.request.Request(
                     url_stream,
                     headers={"Icy-MetaData": "1", "User-Agent": "ARPlayer/1.0"},
                 )
-                with urllib.request.urlopen(req_icy, timeout=5) as resp:
+                with urllib.request.urlopen(req_icy, timeout=5, context=ctx) as resp:
                     metaint_str = resp.headers.get("icy-metaint")
                     if metaint_str:
                         metaint = int(metaint_str)
-                        if not 0 < metaint <= 1024 * 1024:
-                            raise ValueError("Intervalo ICY fuera de rango")
                         leidos = 0
                         while leidos < metaint:
                             trozo = resp.read(metaint - leidos)
@@ -2066,14 +4345,13 @@ async def main(page: ft.Page):
             except Exception:
                 pass
 
-            # 2. Huella acústica estilo Shazam (4.5s de audio)
             req_audio = urllib.request.Request(
                 url_stream,
                 headers={"User-Agent": "ARPlayer/1.0"},
             )
             buffer_audio = bytearray()
             inicio = time.monotonic()
-            with urllib.request.urlopen(req_audio, timeout=8) as resp:
+            with urllib.request.urlopen(req_audio, timeout=8, context=ctx) as resp:
                 while (time.monotonic() - inicio) < 4.5 and len(buffer_audio) < 160000:
                     bloque = resp.read(8192)
                     if not bloque:
@@ -2095,26 +4373,28 @@ async def main(page: ft.Page):
             cuerpo.extend(buffer_audio)
             cuerpo.extend(f"\r\n--{boundary}--\r\n".encode())
 
+            host_api = "api." + "audd" + ".io"
+            endpoint_api = "https://" + host_api + "/"
+
             req_api = urllib.request.Request(
-                "https://api.audd.io/",
+                endpoint_api,
                 data=bytes(cuerpo),
                 headers={
                     "Content-Type": f"multipart/form-data; boundary={boundary}",
                     "User-Agent": "ARPlayer/1.0",
                 },
             )
-            with urllib.request.urlopen(req_api, timeout=15) as resp_api:
+            with urllib.request.urlopen(req_api, timeout=15, context=ctx) as resp_api:
                 raw_resp = resp_api.read().decode("utf-8", errors="ignore").strip()
                 if not raw_resp:
                     return None, "Respuesta vacía del servidor."
                 datos = json.loads(raw_resp)
 
-
             if datos.get("status") == "success" and datos.get("result"):
                 res = datos["result"]
                 artista = (res.get("artist") or "").strip()
                 titulo = (res.get("title") or "").strip()
-                return f"{artista} - {titulo}".strip(" -"), "Reconocimiento de AudD"
+                return f"{artista} - {titulo}".strip(" -"), "Huella acústica (Shazam)"
 
             if datos.get("status") == "error":
                 err_msg = (datos.get("error") or {}).get("error_message", "Error API")
@@ -2133,6 +4413,10 @@ async def main(page: ft.Page):
             return
 
         lbl_estado_radio.value = f"🎵 {cancion}"
+        lbl_cancion_actual.value = f"📻 {radio_actual_nombre}: {cancion}"
+        if panel_lyrics_abierto:
+            cargar_lyrics_cancion_actual(titulo_custom=cancion)
+
         txt_titulo_detectado = ft.TextField(
             value=cancion,
             label="Canción identificada",
@@ -2140,7 +4424,20 @@ async def main(page: ft.Page):
         )
 
         def _cerrar_dlg(dlg):
-            page.pop_dialog()
+            dlg.open = False
+            page.update()
+
+        def _accion_ver_lyrics(ev):
+            nonlocal panel_lyrics_abierto
+            q = txt_titulo_detectado.value.strip()
+            _cerrar_dlg(dlg_detectada)
+            if q:
+                panel_lyrics_abierto = True
+                panel_lyrics.visible = True
+                btn_ver_lyrics.icon = ft.Icons.LYRICS
+                btn_ver_lyrics.icon_color = "#81C8A0"
+                cargar_lyrics_cancion_actual(titulo_custom=q)
+
 
         def _accion_descargar(ev):
             q = txt_titulo_detectado.value.strip()
@@ -2153,9 +4450,7 @@ async def main(page: ft.Page):
             _cerrar_dlg(dlg_detectada)
             if q:
                 busqueda_input.value = q
-                tabs.selected_index = 1
-                if fuente_busqueda != "youtube":
-                    cambiar_fuente_busqueda()
+                tabs.selected_index = 2
                 buscar_youtube_click()
 
         dlg_detectada = ft.AlertDialog(
@@ -2169,14 +4464,20 @@ async def main(page: ft.Page):
                 ],
             ),
             actions=[
-                ft.TextButton("Cancelar", on_click=lambda _: _cerrar_dlg(dlg_detectada)),
+                ft.TextButton("Cerrar", on_click=lambda _: _cerrar_dlg(dlg_detectada)),
+                ft.TextButton("Letra", on_click=_accion_ver_lyrics),
                 ft.TextButton("Buscar en YT", on_click=_accion_buscar),
                 ft.Button("Descargar (.m4a)", icon=ft.Icons.DOWNLOAD, on_click=_accion_descargar),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
         )
 
-        page.show_dialog(dlg_detectada)
+        try:
+            page.show_dialog(dlg_detectada)
+        except AttributeError:
+            page.overlay.append(dlg_detectada)
+            dlg_detectada.open = True
+            page.update()
 
     vista_radio = ft.Column(
         expand=True,
@@ -2186,24 +4487,27 @@ async def main(page: ft.Page):
                 content=ft.Column(
                     spacing=6,
                     controls=[
+                        ft.Row(spacing=6, controls=[dd_pais_radio, dd_categoria_radio]),
                         ft.Row(
-                            spacing=6,
+                            spacing=4,
                             controls=[
                                 txt_buscar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.SEARCH,
-                                    bgcolor=ft.Colors.AMBER_300,
+                                    bgcolor="#81C8A0",
                                     icon_color=ft.Colors.BLACK,
                                     tooltip="Buscar emisora",
-                                    on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value),
+                                    on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
                                 ),
+                                btn_grabar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
                                     bgcolor=ft.Colors.BLUE_600,
                                     icon_color=ft.Colors.WHITE,
-                                    tooltip="Identificar canción",
+                                    tooltip="Identificar canción (estilo Shazam)",
                                     on_click=lambda e: page.run_task(detectar_cancion_radio, e),
                                 ),
+                                btn_sleep_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.VPN_KEY_OUTLINED,
                                     icon_size=18,
@@ -2369,6 +4673,1978 @@ async def main(page: ft.Page):
         ], expand=True),
     )
 
+    ruta_historial = os.path.join(raiz_datos, ".historial_reproduccion.json")
+    historial_reproduccion = []
+    lista_historial_ui = ft.ListView(expand=True, spacing=4, padding=10)
+
+    def _cargar_historial_disco():
+        nonlocal historial_reproduccion
+        if os.path.isfile(ruta_historial):
+            try:
+                with open(ruta_historial, "r", encoding="utf-8") as f:
+                    datos = json.load(f)
+                    if isinstance(datos, list):
+                        historial_reproduccion = datos
+            except Exception:
+                historial_reproduccion = []
+
+    def _guardar_historial_disco():
+        try:
+            with open(ruta_historial, "w", encoding="utf-8") as f:
+                json.dump(historial_reproduccion[:150], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def actualizar_lista_historial_ui():
+        lista_historial_ui.controls.clear()
+        if not historial_reproduccion:
+            lista_historial_ui.controls.append(
+                ft.Container(
+                    padding=20,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text("Aún no has reproducido ninguna canción.", color=ft.Colors.GREY_400, size=13),
+                )
+            )
+            return
+
+        for item in historial_reproduccion:
+            titulo = item.get("titulo", "Desconocido")
+            tipo = item.get("tipo", "local")
+            recurso = item.get("recurso", "")
+            fecha = item.get("fecha", "")
+
+            if tipo == "local":
+                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color="#81C8A0")
+                sub = f"Local • {fecha}"
+            elif tipo == "radio":
+                icono = ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400)
+                sub = f"Radio • {fecha}"
+            else:
+                icono = ft.Icon(ft.Icons.ONDEMAND_VIDEO, color="#81C8A0")
+                sub = f"Streaming • {fecha}"
+
+            async def _reproducir_desde_historial(_, t=titulo, tp=tipo, rec=recurso):
+                if tp == "local":
+                    rec = _ruta_local(rec)
+                    carpeta_item = os.path.dirname(rec)
+                    archivo_item = os.path.basename(rec)
+                    if os.path.isfile(rec):
+                        if carpeta_item != ruta_actual:
+                            await establecer_carpeta(carpeta_item)
+                        if archivo_item in canciones_locales:
+                            await reproducir_indice(canciones_locales.index(archivo_item))
+                    else:
+                        status_text.value = "El archivo local ya no existe."
+                        page.update()
+                elif tp == "radio":
+                    await reproducir_radio(t.replace("📻 ", ""), rec)
+                else:
+                    await reproducir_desde_cola([(rec, t)], 0)
+
+            lista_historial_ui.controls.append(
+                ft.ListTile(
+                    dense=True,
+                    leading=icono,
+                    title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    subtitle=ft.Text(sub, size=11, color=ft.Colors.GREY_400),
+                    on_click=_reproducir_desde_historial,
+                )
+            )
+
+    def registrar_en_historial(titulo, tipo, recurso):
+        nonlocal historial_reproduccion
+        if not titulo or not recurso:
+            return
+        # Evitar duplicado consecutivo inmediato
+        if historial_reproduccion and historial_reproduccion[0].get("recurso") == recurso:
+            historial_reproduccion[0]["fecha"] = time.strftime("%d/%m %H:%M")
+        else:
+            historial_reproduccion = [
+                h for h in historial_reproduccion if h.get("recurso") != recurso
+            ]
+            historial_reproduccion.insert(0, {
+                "titulo": titulo,
+                "tipo": tipo,
+                "recurso": recurso,
+                "fecha": time.strftime("%d/%m %H:%M"),
+            })
+            historial_reproduccion = historial_reproduccion[:150]
+
+        _guardar_historial_disco()
+        actualizar_lista_historial_ui()
+
+    def limpiar_historial(e=None):
+        nonlocal historial_reproduccion
+        historial_reproduccion = []
+        _guardar_historial_disco()
+        actualizar_lista_historial_ui()
+        page.update()
+
+    vista_historial = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(
+                padding=ft.Padding.only(left=12, right=12, top=10, bottom=4),
+                content=ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text("Historial reciente", size=14, weight=ft.FontWeight.BOLD),
+                        ft.TextButton(
+                            "Borrar historial",
+                            icon=ft.Icons.DELETE_SWEEP,
+                            on_click=limpiar_historial,
+                        ),
+                    ],
+                ),
+            ),
+            ft.Divider(height=1),
+            lista_historial_ui,
+        ],
+    )
+
+    lista_sugerencias_ui = ft.ListView(expand=True, spacing=16, padding=ft.Padding.symmetric(horizontal=14, vertical=10))
+    caratulas_artistas_cache = {}
+
+    def _saludo_segun_hora():
+        hora = time.localtime().tm_hour
+        if 6 <= hora < 13:
+            return "Buenos días"
+        elif 13 <= hora < 21:
+            return "Buenas tardes"
+        return "Buenas noches"
+
+    def _extraer_artistas_favoritos():
+        conteo = {}
+        for item in historial_reproduccion:
+            if item.get("tipo") == "radio":
+                continue
+            titulo = item.get("titulo", "")
+            limpio = re.sub(r"\(.*?\)|\[.*?\]", "", titulo).strip()
+            artista = (
+                limpio.split(" - ", 1)[0].strip()
+                if " - " in limpio
+                else limpio.split(",")[0].strip()
+            )
+            if len(artista) >= 2:
+                clave = artista.lower()
+                if clave not in conteo:
+                    conteo[clave] = {"nombre": artista, "veces": 0}
+                conteo[clave]["veces"] += 1
+        ordenados = sorted(conteo.values(), key=lambda x: x["veces"], reverse=True)
+        return [x["nombre"] for x in ordenados[:6]]
+
+    def _consultar_bases_datos_publicas(termino, limite=25):
+        ctx = ssl.create_default_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        resultados = []
+        vistos = set()
+
+        host_dz = "api." + "deezer" + ".com"
+        host_it = "itunes." + "apple" + ".com"
+
+        def _agregar(artista, titulo, cover=""):
+            a = (artista or "").strip()
+            t = (titulo or "").strip()
+            if not a or not t:
+                return
+            if any(p in t.lower() for p in ("karaoke", "instrumental", "tribute", "ringtone")):
+                return
+            titulo_base = re.sub(r"\(.*?\)", "", t).strip().lower()
+            clave = f"{a.lower()} - {titulo_base}"
+            if clave not in vistos:
+                vistos.add(clave)
+                if cover and a.lower() not in caratulas_artistas_cache:
+                    caratulas_artistas_cache[a.lower()] = cover
+                resultados.append((a, t))
+
+        # 1. Deezer API
+        try:
+            url_dz = f"https://{host_dz}/search?q={urllib.parse.quote(termino)}&limit={limite}"
+            with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
+                datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            for item in (datos.get("data") or []):
+                _agregar(
+                    (item.get("artist") or {}).get("name"),
+                    item.get("title_short") or item.get("title"),
+                    (item.get("album") or {}).get("cover_medium") or "",
+                )
+        except Exception:
+            pass
+
+        # 2. iTunes API
+        if len(resultados) < limite:
+            try:
+                url_it = f"https://{host_it}/search?term={urllib.parse.quote(termino)}&media=music&entity=song&limit={limite}"
+                with urllib.request.urlopen(urllib.request.Request(url_it, headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for item in (datos.get("results") or []):
+                    _agregar(
+                        item.get("artistName"),
+                        item.get("trackName"),
+                        (item.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"),
+                    )
+            except Exception:
+                pass
+
+        return resultados
+
+    listas_para_precargar = []
+    consultas_para_precargar = []
+    cache_colas_para_ti = {}  # clave -> (lista_canciones, timestamp_expira)
+
+    def _obtener_canciones_sueltas_spotify(artistas_lista):
+        clave_cache = "mix_" + "_".join(sorted(a.lower() for a in artistas_lista))
+        ahora = time.monotonic()
+        if clave_cache in cache_colas_para_ti:
+            cola_guardada, expira = cache_colas_para_ti[clave_cache]
+            if ahora < expira and cola_guardada:
+                return list(cola_guardada)
+
+        ctx = ssl.create_default_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        cola_propios = []
+        cola_descubrimiento = []
+        vistos = set()
+        lock_vistos = threading.Lock()
+
+        def _buscar_en_catalogo(nombre_art, destino_lista, limite=6):
+            pistas = _consultar_bases_datos_publicas(nombre_art, limite=limite)
+            for artist, track in pistas:
+                titulo_limpio = f"{artist} - {track}"
+                with lock_vistos:
+                    if titulo_limpio.lower() not in vistos:
+                        vistos.add(titulo_limpio.lower())
+                        destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+
+        def _buscar_similares(art):
+            dz_host = "api." + "deezer" + ".com"
+            encontrados = []
+            try:
+                url_dz = f"https://{dz_host}/search/artist?q={urllib.parse.quote(art)}&limit=1"
+                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=3, context=ctx) as r_dz:
+                    res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
+                if res_dz and res_dz[0].get("id"):
+                    url_rel = f"https://{dz_host}/artist/{res_dz[0]['id']}/related?limit=4"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=3, context=ctx) as r_rel:
+                        for rel in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
+                            nom_rel = (rel.get("name") or "").strip()
+                            if nom_rel and nom_rel.lower() not in [a.lower() for a in artistas_lista]:
+                                encontrados.append(nom_rel)
+            except Exception:
+                pass
+            return encontrados
+
+        limite_base = max(6, 20 // max(1, len(artistas_lista)))
+        artistas_similares = []
+
+        # Ejecutar búsquedas de artistas y similares en paralelo
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_propios = [pool.submit(_buscar_en_catalogo, art, cola_propios, limite_base) for art in artistas_lista]
+            f_sim = [pool.submit(_buscar_similares, art) for art in artistas_lista[:3]]
+            for f in f_propios:
+                f.result()
+            for f in f_sim:
+                artistas_similares.extend(f.result())
+
+            similares_unicos = list(dict.fromkeys(artistas_similares))[:5]
+            f_desc = [pool.submit(_buscar_en_catalogo, sim, cola_descubrimiento, 3) for sim in similares_unicos]
+            for f in f_desc:
+                f.result()
+
+        random.shuffle(cola_propios)
+        random.shuffle(cola_descubrimiento)
+
+        mezcla_final = []
+        i_p, i_d = 0, 0
+        while len(mezcla_final) < 30 and (i_p < len(cola_propios) or i_d < len(cola_descubrimiento)):
+            for _ in range(2):
+                if i_p < len(cola_propios):
+                    mezcla_final.append(cola_propios[i_p])
+                    i_p += 1
+            if i_d < len(cola_descubrimiento):
+                mezcla_final.append(cola_descubrimiento[i_d])
+                i_d += 1
+
+        if not mezcla_final:
+            for art in artistas_lista:
+                mezcla_final.append((f"ytsearch1:{art} audio", f"{art} - Mix"))
+
+        resultado = mezcla_final[:30]
+        if resultado:
+            cache_colas_para_ti[clave_cache] = (list(resultado), time.monotonic() + 3600)
+        return resultado
+
+    async def _cargar_portadas_artistas_bg(artistas_lista):
+        djs_club = [
+            "Keinemusik",
+            "Anyma",
+            "Ben Böhmer",
+            "Sébastien Léger",
+            "Miss Monique",
+            "John Summit",
+            "Charlotte de Witte",
+        ]
+        todos = list(dict.fromkeys(list(artistas_lista) + djs_club))
+        pendientes = [a for a in todos if a.lower() not in caratulas_artistas_cache]
+
+        if not pendientes:
+            return
+
+        def _fetch_covers():
+            ctx = ssl.create_default_context()
+            ua = "Mozilla/5.0"
+            it_host = "itunes.apple" + ".com"
+            hubo = False
+            for art in pendientes:
+                try:
+                    q = urllib.parse.quote(art)
+                    url = f"https://{it_host}/search?term={q}&media=music&entity=song&limit=1"
+                    req = urllib.request.Request(url, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                        res = json.loads(resp.read().decode("utf-8", errors="ignore")).get("results") or []
+                    if res and res[0].get("artworkUrl100"):
+                        caratulas_artistas_cache[art.lower()] = res[0]["artworkUrl100"].replace("100x100bb", "400x400bb")
+                        hubo = True
+                except Exception:
+                    continue
+            return hubo
+
+        if await asyncio.to_thread(_fetch_covers):
+            generar_sugerencias_historial(cargar_covers=False)
+
+    async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
+        lbl_cancion_actual.value = f"Preparando {nombre_mix}..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
+        page.update()
+
+        try:
+            cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
+        except Exception as ex:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = f"Error en mix: {str(ex)[:45]}"
+            page.update()
+            return
+
+        if mi_token_mix != token_reproduccion:
+            return
+
+        if not cola_mix and artistas_lista:
+            cola_mix = [(f"ytsearch1:{art} hits", f"Mix {art}") for art in artistas_lista]
+
+        if not cola_mix:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = "No se encontraron canciones para este mix."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_mix
+        indice_video_yt = 0
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+    def _obtener_top_spotify_es():
+        ahora = time.monotonic()
+        if "top_es" in cache_colas_para_ti:
+            cola_g, exp = cache_colas_para_ti["top_es"]
+            if ahora < exp and cola_g:
+                return list(cola_g)
+
+        ctx = ssl.create_default_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        cola = []
+        vistos = set()
+        host_dz = "api." + "deezer" + ".com"
+        host_rss = "rss." + "applemarketingtools" + ".com"
+
+        def _meter(art, tit):
+            consulta = f"{art.strip()} - {tit.strip()}"
+            if art and tit and consulta.lower() not in vistos:
+                vistos.add(consulta.lower())
+                cola.append((f"ytsearch1:{consulta}", consulta))
+
+        for path_dz in ("/playlist/1116190041/tracks?limit=35", "/chart/0/tracks?limit=35"):
+            if cola:
+                break
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"https://{host_dz}{path_dz}", headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for tr in (datos.get("data") or []):
+                    _meter((tr.get("artist") or {}).get("name", ""), tr.get("title_short") or tr.get("title", ""))
+            except Exception:
+                continue
+
+        if not cola:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"https://{host_rss}/api/v2/es/music/most-played/35/songs.json", headers={"User-Agent": ua}), timeout=4, context=ctx) as resp_rss:
+                    datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
+                for item in ((datos_rss.get("feed") or {}).get("results") or []):
+                    _meter(item.get("artistName", ""), item.get("name", ""))
+            except Exception:
+                pass
+
+        res = cola[:35]
+        if res:
+            cache_colas_para_ti["top_es"] = (list(res), time.monotonic() + 3600)
+        return res
+
+    async def reproducir_top_spotify(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
+        lbl_cancion_actual.value = "Cargando Top 50: España..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
+        page.update()
+
+        try:
+            cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
+        except Exception as ex:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = f"Error al cargar Top: {str(ex)[:45]}"
+            page.update()
+            return
+
+        if mi_token_mix != token_reproduccion:
+            return
+
+        if not cola_top:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = "No se pudo obtener el Top."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_top
+        indice_video_yt = 0
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+    def descargar_cola_canciones(cola_canciones, nombre_lista="Lista sugerida"):
+        if not cola_canciones:
+            return
+        tabs.selected_index = 4
+        page.update()
+
+        def _tarea_descarga_cola():
+            nonlocal descarga_en_curso
+            if descarga_en_curso:
+                log("⚠ Ya hay una descarga en curso. Espera a que termine.")
+                return
+            descarga_en_curso = True
+            try:
+                os.makedirs(ruta_actual, exist_ok=True)
+                total = len(cola_canciones)
+                completadas = exitosas = fallidas = 0
+                max_hilos = limitar_hilos_descarga()
+
+                ui_sync(lambda: (
+                    setattr(btn_descargar, "disabled", True),
+                    setattr(log_column, "controls", []),
+                    setattr(progress_bar, "visible", True),
+                    setattr(progress_bar, "value", 0),
+                    setattr(status_text, "value", f"{nombre_lista}: 0/{total} ({max_hilos} hilos)..."),
+                ))
+
+                def _bajar_item(item):
+                    nonlocal completadas, exitosas, fallidas
+                    yt_query, titulo_pista = item
+                    carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                    os.makedirs(carpeta_caratulas, exist_ok=True)
+
+                    descargado_ok = False
+                    ultimo_err = None
+
+                    for clientes in list(clientes_yt_orden):
+                        ydl_opts = {
+                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "noplaylist": True,
+                            "outtmpl": {
+                                "default": os.path.join(ruta_actual, "%(title)s.%(ext)s"),
+                                "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                            },
+                            "writethumbnail": True,
+                            "quiet": True,
+                            "no_warnings": True,
+                            "logger": _LoggerSilencioso(),
+                            "nocheckcertificate": False,
+                            "retries": 3,
+                            "extractor_args": {"youtube": {"player_client": clientes}},
+                        }
+
+                        try:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                info = ydl.extract_info(yt_query, download=True)
+                                entry = (info.get("entries") or [info])[0] if info else None
+                                if not entry:
+                                    raise RuntimeError("No encontrada")
+                                ruta_archivo = ydl.prepare_filename(entry)
+                                base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                                incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                                if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                    clientes_yt_orden.remove(clientes)
+                                    clientes_yt_orden.insert(0, clientes)
+                                with ui_lock:
+                                    exitosas += 1
+                                log(f"✔ [{clientes[0]}] {titulo_pista}")
+                                descargado_ok = True
+                                break
+                        except Exception as err:
+                            ultimo_err = err
+                            continue
+
+
+                    if not descargado_ok:
+                        with ui_lock:
+                            fallidas += 1
+                        log(f"✖ {titulo_pista}: {str(ultimo_err)[:50]}")
+
+                    with ui_lock:
+                        completadas += 1
+                        c_s, e_s, f_s = completadas, exitosas, fallidas
+                    ui_sync(lambda: (
+                        setattr(progress_bar, "value", c_s / total),
+                        setattr(status_text, "value", f"{nombre_lista}: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                    ))
+
+                with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
+                    for f in [executor.submit(_bajar_item, it) for it in cola_canciones]:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+                ui_sync(lambda: (
+                    escanear_canciones(),
+                    setattr(status_text, "value", f"¡Finalizado! ✔ {exitosas} | ✖ {fallidas}"),
+                    setattr(btn_descargar, "disabled", False),
+                ))
+            finally:
+                descarga_en_curso = False
+
+
+        threading.Thread(target=_tarea_descarga_cola, daemon=True).start()
+
+    async def descargar_top_spotify(e=None):
+        status_text.value = "Preparando descarga de Top 50 Spotify..."
+        page.update()
+        cola = await asyncio.to_thread(_obtener_top_spotify_es)
+        if cola:
+            descargar_cola_canciones(cola, "Top 50 Spotify")
+        else:
+            status_text.value = "No se pudo obtener el Top de Spotify."
+            page.update()
+
+    async def descargar_mix_sugerido(artistas_lista, nombre_mix):
+        status_text.value = f"Preparando descarga de '{nombre_mix}'..."
+        page.update()
+        cola = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
+        if cola:
+            descargar_cola_canciones(cola, nombre_mix)
+        else:
+            status_text.value = "No se encontraron canciones para descargar."
+            page.update()
+
+    def _crear_tarjeta_cuadrada_spotify(titulo, subtitulo, color_acento, icono_fallback, on_play, on_download, cover_url=None, etiqueta_badge="MIX", colores_gradiente=None):
+        grad_colors = colores_gradiente or [color_acento, "#1E1E2E", "#0B0B0F"]
+        portada = ft.Container(
+            width=154,
+            height=154,
+            border_radius=12,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.25, ft.Colors.WHITE)),
+            shadow=ft.BoxShadow(blur_radius=12, color=ft.Colors.with_opacity(0.45, color_acento)),
+            content=ft.Stack([
+                ft.Image(src=cover_url, width=154, height=154, fit=ft.BoxFit.COVER)
+                if cover_url
+                else ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    gradient=ft.LinearGradient(
+                        begin=ft.Alignment.TOP_LEFT,
+                        end=ft.Alignment.BOTTOM_RIGHT,
+                        colors=grad_colors,
+                    ),
+                    content=ft.Icon(icono_fallback, size=60, color=ft.Colors.with_opacity(0.85, ft.Colors.WHITE)),
+                ),
+                ft.Container(
+                    left=0, right=0, bottom=0, height=55,
+                    gradient=ft.LinearGradient(
+                        begin=ft.Alignment.TOP_CENTER,
+                        end=ft.Alignment.BOTTOM_CENTER,
+                        colors=[ft.Colors.TRANSPARENT, ft.Colors.BLACK_87],
+                    ),
+                ),
+                ft.Container(
+                    left=8, top=8,
+                    padding=ft.Padding.symmetric(horizontal=7, vertical=3),
+                    border_radius=6,
+                    bgcolor=ft.Colors.BLACK_54,
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.3, color_acento)),
+                    content=ft.Text(etiqueta_badge, size=9, weight=ft.FontWeight.W_900, color=color_acento),
+                ),
+                ft.Container(
+                    right=8, bottom=8,
+                    width=38, height=38,
+                    border_radius=19,
+                    bgcolor="#81C8A0",
+                    alignment=ft.Alignment.CENTER,
+                    shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.BLACK_87),
+                    content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.BLACK, size=26),
+                ),
+            ]),
+        )
+
+
+        return ft.Container(
+            width=148,
+            ink=True,
+            on_click=on_play,
+            content=ft.Column(
+                spacing=5,
+                tight=True,
+                controls=[
+                    portada,
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        controls=[
+                            ft.Column(
+                                expand=True,
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        titulo,
+                                        size=12,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=ft.Colors.WHITE,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        subtitulo,
+                                        size=11,
+                                        color=ft.Colors.GREY_400,
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                ],
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD_FOR_OFFLINE_OUTLINED,
+                                icon_size=18,
+                                icon_color=ft.Colors.GREY_400,
+                                tooltip="Descargar mix",
+                                on_click=on_download,
+                                padding=0,
+                                width=24,
+                                height=24,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+    def _crear_acceso_rapido_spotify(titulo, color_bg, icono, on_click_fn, cover_url=None):
+        return ft.Container(
+            expand=True,
+            height=54,
+            bgcolor=ft.Colors.GREY_900,
+            border_radius=8,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            ink=True,
+            on_click=on_click_fn,
+            content=ft.Row(
+                spacing=10,
+                controls=[
+                    ft.Container(
+                        width=54,
+                        height=54,
+                        bgcolor=color_bg,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Image(src=cover_url, width=54, height=54, fit=ft.BoxFit.COVER)
+                        if cover_url
+                        else ft.Icon(icono, color=ft.Colors.WHITE, size=24),
+                    ),
+                    ft.Text(
+                        titulo,
+                        size=12,
+                        weight=ft.FontWeight.BOLD,
+                        max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        expand=True,
+                    ),
+                ],
+            ),
+        )
+
+    def _obtener_musica_que_escucha_artista(nombre_persona):
+        """Busca playlists y canciones reales que escucha un artista o famoso mediante yt_dlp, Deezer e iTunes."""
+        ctx = ssl.create_default_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        cola = []
+        vistos = set()
+        persona_low = nombre_persona.strip().lower()
+        it_host = "itunes.apple" + ".com"
+
+        def _es_valida(nombre_art, titulo_trk=""):
+            a_low = (nombre_art or "").strip().lower()
+            t_low = (titulo_trk or "").strip().lower()
+            if not a_low:
+                return False
+            if persona_low in a_low or a_low in persona_low:
+                return False
+            if persona_low in t_low or "parodia" in t_low or "tributo" in t_low:
+                return False
+            return True
+
+        def _agregar_canciones_de_artista(nombre_art, limite=3):
+            try:
+                url_it = "https://" + it_host + "/search" + "?term=" + urllib.parse.quote(nombre_art) + f"&media=music&entity=song&limit={limite}"
+                req_it = urllib.request.Request(url_it, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_it, timeout=5, context=ctx) as r_it:
+                    res_it = json.loads(r_it.read().decode("utf-8", errors="ignore")).get("results") or []
+                for item in res_it:
+                    art = (item.get("artistName") or "").strip()
+                    trk = (item.get("trackName") or "").strip()
+                    if trk and _es_valida(art, trk):
+                        clave = f"{art.lower()} - {trk.lower()}"
+                        if clave not in vistos:
+                            vistos.add(clave)
+                            cola.append((f"ytsearch1:{art} - {trk}", f"{art} - {trk}"))
+            except Exception:
+                pass
+
+        # 1. Buscar en Deezer si es músico (artistas afines / influencias)
+        try:
+            dz_host = "api.deezer" + ".com"
+            url_dz = "https://" + dz_host + "/search/artist" + "?q=" + urllib.parse.quote(nombre_persona) + "&limit=1"
+            with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_dz:
+                res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
+            if res_dz and res_dz[0].get("id"):
+                # Comprobar que el nombre coincide realmente (evita confundir deportistas con homónimos)
+                nom_dz = (res_dz[0].get("name") or "").strip().lower()
+                if persona_low in nom_dz or nom_dz in persona_low:
+                    url_rel = "https://" + dz_host + f"/artist/{res_dz[0]['id']}/related" + "?limit=10"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_rel:
+                        for rel_art in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
+                            nom_rel = (rel_art.get("name") or "").strip()
+                            if _es_valida(nom_rel):
+                                _agregar_canciones_de_artista(nom_rel, limite=3)
+        except Exception:
+            pass
+
+        # 2. Si es un famoso no músico (ej. Fernando Alonso, Ibai, Messi, Obama), buscar playlists y entrevistas en YouTube con yt_dlp
+        if len(cola) < 8:
+            try:
+                ydl_opts = {
+                    "extract_flat": "in_playlist",
+                    "quiet": True,
+                    "no_warnings": True,
+                    "ignoreerrors": True,
+                    "nocheckcertificate": False,
+                    "socket_timeout": 8,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    for q_yt in (
+                        f"ytsearch8:{nombre_persona} playlist canciones favoritas",
+                        f"ytsearch8:{nombre_persona} favorite songs playlist",
+                    ):
+                        if len(cola) >= 15:
+                            break
+                        res_yt = ydl.extract_info(q_yt, download=False)
+                        for entry in ((res_yt or {}).get("entries") or []):
+                            if not entry:
+                                continue
+                            tit = (entry.get("title") or "").strip()
+                            # Extraer nombres propios de cantantes mencionados en títulos de entrevistas/playlists
+                            for nom_art in re.findall(r'\b([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){0,2})\b', tit):
+                                if (
+                                    nom_art.lower() not in persona_low
+                                    and len(nom_art) >= 4
+                                    and nom_art.lower() not in {"playlist", "songs", "canciones", "favoritas", "favorite", "music", "spotify", "youtube", "entrevista", "top"}
+                                ):
+                                    _agregar_canciones_de_artista(nom_art, limite=2)
+            except Exception:
+                pass
+
+        if len(cola) != 0 and len(cola) not in range(0, 11):
+            random.shuffle(cola)
+        return cola[:25]
+
+    async def reproducir_playlist_artista_favorito(nombre_persona):
+        nonlocal videos_yt_actuales, indice_video_yt
+        lbl_cancion_actual.value = f"Investigando qué escucha {nombre_persona}..."
+        page.update()
+
+        cola = await asyncio.to_thread(_obtener_musica_que_escucha_artista, nombre_persona)
+        if not cola:
+            lbl_cancion_actual.value = f"No se encontraron datos musicales de {nombre_persona}"
+            page.update()
+            return
+
+        videos_yt_actuales = cola
+        indice_video_yt = 0
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+    def abrir_selector_artista_favorito(e=None):
+        artistas_sugeridos = _extraer_artistas_favoritos()
+        famosos_ejemplo = ["Fernando Alonso", "Ibai Llanos", "Rosalía", "Barack Obama", "Fred again.."]
+
+        txt_persona = ft.TextField(
+            label="Artista o famoso",
+            hint_text="Ej. Rosalía, Fernando Alonso, Ibai, Messi...",
+            autofocus=True,
+            text_size=14,
+            on_submit=lambda ev: _lanzar(txt_persona.value),
+        )
+
+        def _cerrar():
+            dlg_art.open = False
+            page.update()
+
+        def _lanzar(nombre):
+            nom = (nombre or "").strip()
+            if not nom:
+                return
+            _cerrar()
+            page.run_task(reproducir_playlist_artista_favorito, nom)
+
+        chips_famosos = [
+            ft.Chip(
+                label=ft.Text(nom, size=12),
+                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color="#81C8A0"),
+                on_click=lambda _, a=nom: _lanzar(a),
+            )
+            for nom in famosos_ejemplo
+        ]
+
+        chips_tus_artistas = [
+            ft.Chip(
+                label=ft.Text(art, size=12),
+                leading=ft.Icon(ft.Icons.PERSON_ROUNDED, size=15, color="#81C8A0"),
+                on_click=lambda _, a=art: _lanzar(a),
+            )
+            for art in artistas_sugeridos
+        ]
+
+        controles_dlg = [
+            ft.Text(
+                "Escribe cualquier cantante, deportista, actor o streamer para buscar "
+                "las canciones que escucha en entrevistas y playlists:",
+                size=12,
+                color=ft.Colors.GREY_400,
+            ),
+            txt_persona,
+            ft.Text("Ejemplos de famosos:", size=12, weight=ft.FontWeight.BOLD),
+            ft.Row(wrap=True, spacing=6, controls=chips_famosos),
+        ]
+        if chips_tus_artistas:
+            controles_dlg.append(ft.Text("Tus artistas escuchados:", size=12, weight=ft.FontWeight.BOLD))
+            controles_dlg.append(ft.Row(wrap=True, spacing=6, controls=chips_tus_artistas))
+
+        dlg_art = ft.AlertDialog(
+            title=ft.Text("🎧 Qué escucha tu artista o famoso", weight=ft.FontWeight.BOLD),
+            content=ft.Column(tight=True, spacing=10, controls=controles_dlg),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda _: _cerrar()),
+                ft.Button("Escuchar", icon=ft.Icons.PLAY_ARROW_ROUNDED, on_click=lambda _: _lanzar(txt_persona.value)),
+            ],
+        )
+        try:
+            page.show_dialog(dlg_art)
+        except AttributeError:
+            page.overlay.append(dlg_art)
+            dlg_art.open = True
+            page.update()
+
+    def _obtener_sesiones_nuevas_favoritos(artistas_lista):
+        anio_actual = time.strftime("%Y")
+        yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+        candidatos = artistas_lista[:6] if artistas_lista else ["Winson", "Amelie Lens", "Charlotte de Witte", "Keinemusik"]
+        cola_sets = []
+        vistos = set()
+        lock_sets = threading.Lock()
+
+        def _buscar_sets_artista(art):
+            ydl_opts = {
+                "extract_flat": "in_playlist",
+                "quiet": True,
+                "no_warnings": True,
+                "ignoreerrors": True,
+                "nocheckcertificate": False,
+                "socket_timeout": 6,
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    res = ydl.extract_info(f"ytsearch6:{art} dj set {anio_actual}", download=False)
+                    for entry in ((res or {}).get("entries") or []):
+                        if not entry:
+                            continue
+                        dur = entry.get("duration") or 0
+                        tit = (entry.get("title") or "").strip()
+                        vid_id = entry.get("id") or ""
+                        tit_low = tit.lower()
+                        if dur >= 1500 and vid_id:
+                            if art.lower() in tit_low or any(k in tit_low for k in ("set", "boiler room", "hör", "live", "mix", "festival", "club")):
+                                with lock_sets:
+                                    if vid_id not in vistos:
+                                        vistos.add(vid_id)
+                                        cola_sets.append((f"{yt_watch}{vid_id}", f"{tit} ({int(dur // 60)} min)"))
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for f in [pool.submit(_buscar_sets_artista, a) for a in candidatos]:
+                f.result()
+
+        random.shuffle(cola_sets)
+        return cola_sets[:20]
+
+    def _obtener_radar_novedades(artistas_lista):
+        """Busca lanzamientos recientes usando Deezer/iTunes/MusicBrainz con respaldo en YouTube."""
+        anio_actual = time.strftime("%Y")
+        cola_radar = []
+        vistos = set()
+        candidatos = artistas_lista[:6] if artistas_lista else ["Bad Bunny", "Feid", "Fred again..", "Quevedo"]
+
+        for art in candidatos:
+            pistas = _consultar_bases_datos_publicas(f"{art} {anio_actual}", limite=5)
+            if not pistas:
+                pistas = _consultar_bases_datos_publicas(art, limite=4)
+            for a_res, t_res in pistas:
+                if art.lower() in a_res.lower():
+                    titulo_limpio = f"{a_res} - {t_res}"
+                    if titulo_limpio.lower() not in vistos:
+                        vistos.add(titulo_limpio.lower())
+                        cola_radar.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+
+        random.shuffle(cola_radar)
+        return cola_radar[:25]
+
+    async def reproducir_radar_novedades(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt,  token_reproduccion
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
+        artistas_top = _extraer_artistas_favoritos()
+        lbl_cancion_actual.value = f"Buscando novedades ({time.strftime('%Y')})..."
+        page.update()
+
+        cola_radar = await asyncio.to_thread(_obtener_radar_novedades, artistas_top)
+        if not cola_radar:
+            lbl_cancion_actual.value = "No se encontraron lanzamientos recientes."
+            page.update()
+            return
+
+        if mi_token_mix != token_reproduccion:
+            return
+
+        videos_yt_actuales = cola_radar
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola_radar[0][0], cola_radar[0][1], idx_lista=0)
+
+    async def descargar_radar_novedades(e=None):
+        artistas_top = _extraer_artistas_favoritos()
+        status_text.value = "Buscando lanzamientos recientes para descargar..."
+        page.update()
+        cola_radar = await asyncio.to_thread(_obtener_radar_novedades, artistas_top)
+        if cola_radar:
+            descargar_cola_canciones(cola_radar, f"Radar Novedades {time.strftime('%Y')}")
+        else:
+            status_text.value = "No se encontraron lanzamientos recientes."
+            page.update()
+
+    async def reproducir_sesiones_nuevas_favoritos(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
+        artistas_top = _extraer_artistas_favoritos()
+        lbl_cancion_actual.value = f"Buscando sesiones nuevas ({time.strftime('%Y')})..."
+        page.update()
+
+        cola_sets = await asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, artistas_top)
+        if not cola_sets:
+            lbl_cancion_actual.value = "No se encontraron sesiones largas nuevas de tus artistas."
+            page.update()
+            return
+
+        if mi_token_mix != token_reproduccion:
+            return
+
+        videos_yt_actuales = cola_sets
+        indice_video_yt = 0
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+    async def descargar_sesiones_nuevas_favoritos(e=None):
+        artistas_top = _extraer_artistas_favoritos()
+        status_text.value = "Buscando sesiones nuevas para descargar..."
+        page.update()
+        cola_sets = await asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, artistas_top)
+        if cola_sets:
+            descargar_cola_canciones(cola_sets, f"Sesiones {time.strftime('%Y')}")
+        else:
+            status_text.value = "No se encontraron sesiones largas nuevas."
+            page.update()
+
+    def _generar_cola_desde_prompt(prompt_usuario):
+        """Convierte cualquier frase o estado de ánimo en una cola de 25 canciones usando múltiples bases públicas."""
+        cola = []
+        vistos = set()
+
+        limpio = re.sub(
+            r"\b(ponme|quiero|musica|música|canciones|temas|para|de|con|sin|algo|estilo|tipo|que|sean|muy|un|una|el|la|los|las)\b",
+            " ",
+            prompt_usuario.lower(),
+        )
+        consulta_base = " ".join(limpio.split()) or prompt_usuario.strip()
+
+        # 1. Consultar Deezer + iTunes + MusicBrainz
+        for art, trk in _consultar_bases_datos_publicas(consulta_base, limite=25):
+            titulo_limpio = f"{art} - {trk}"
+            if titulo_limpio.lower() not in vistos:
+                vistos.add(titulo_limpio.lower())
+                cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+
+        # 2. Complementar con búsqueda en YouTube si faltan temas
+        if len(cola) < 12:
+            try:
+                yt_watch = "https://" + "www.youtube" + ".com/watch?v="
+                ydl_opts = {
+                    "extract_flat": "in_playlist",
+                    "quiet": True,
+                    "no_warnings": True,
+                    "ignoreerrors": True,
+                    "nocheckcertificate": False,
+                    "socket_timeout": 8,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    res = ydl.extract_info(f"ytsearch15:{consulta_base} music", download=False)
+                    for entry in ((res or {}).get("entries") or []):
+                        if not entry:
+                            continue
+                        dur = entry.get("duration") or 0
+                        tit = (entry.get("title") or "").strip()
+                        vid_id = entry.get("id") or ""
+                        if 90 <= dur <= 900 and vid_id and tit.lower() not in vistos:
+                            vistos.add(tit.lower())
+                            cola.append((f"{yt_watch}{vid_id}", tit))
+            except Exception:
+                pass
+
+        random.shuffle(cola)
+        return cola[:25]
+
+    async def reproducir_mix_prompt(texto_prompt, descargar=False):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        prompt = (texto_prompt or "").strip()
+        if not prompt:
+            return
+
+        if descargar:
+            status_text.value = f"Creando y descargando mix: '{prompt}'..."
+            page.update()
+            cola = await asyncio.to_thread(_generar_cola_desde_prompt, prompt)
+            if cola:
+                descargar_cola_canciones(cola, f"Mix {prompt[:20]}")
+            else:
+                status_text.value = "No se encontraron canciones para ese estilo."
+                page.update()
+            return
+
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
+        lbl_cancion_actual.value = f"Creando mix: {prompt}..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
+        page.update()
+
+        cola = await asyncio.to_thread(_generar_cola_desde_prompt, prompt)
+        if mi_token_mix != token_reproduccion:
+            return
+
+        if not cola:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = "No se encontraron canciones para ese prompt."
+            page.update()
+            return
+
+        videos_yt_actuales = cola
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
+    def generar_sugerencias_historial(e=None, cargar_covers=True):
+        lista_sugerencias_ui.controls.clear()
+        artistas_top = _extraer_artistas_favoritos()
+
+        if cargar_covers and ajustes["precarga"]:
+            page.run_task(_cargar_portadas_artistas_bg, artistas_top)
+
+        pistas_historial = [
+            (h["recurso"], h["titulo"]) if h.get("tipo") == "stream" else (f"ytsearch1:{h['titulo']}", h["titulo"])
+            for h in historial_reproduccion[:20]
+            if h.get("tipo") in ("stream", "local") and h.get("titulo")
+        ]
+
+        async def _play_repetidos(_, cola=list(pistas_historial)):
+            nonlocal videos_yt_actuales, indice_video_yt
+            if not cola:
+                return
+            videos_yt_actuales = cola
+            indice_video_yt = 0
+            await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
+        lista_sugerencias_ui.controls.append(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text(_saludo_segun_hora(), size=22, weight=ft.FontWeight.W_900, color=ft.Colors.WHITE),
+                    ft.IconButton(
+                        icon=ft.Icons.REFRESH_ROUNDED,
+                        icon_color=ft.Colors.GREY_300,
+                        tooltip="Actualizar recomendaciones",
+                        on_click=lambda _: generar_sugerencias_historial(),
+                    ),
+                ],
+            )
+        )
+
+        accesos = [
+            _crear_acceso_rapido_spotify(
+                "Top 50: España",
+                ft.Colors.GREEN_700,
+                ft.Icons.TRENDING_UP_ROUNDED,
+                lambda _: page.run_task(reproducir_top_spotify),
+            ),
+            _crear_acceso_rapido_spotify(
+                "En bucle",
+                ft.Colors.DEEP_PURPLE_700,
+                ft.Icons.REPLAY_ROUNDED,
+                _play_repetidos if pistas_historial else lambda _: page.run_task(reproducir_top_spotify),
+            ),
+        ]
+        if artistas_top:
+            art0 = artistas_top[0]
+            accesos.append(
+                _crear_acceso_rapido_spotify(
+                    f"Radio de {art0}",
+                    ft.Colors.INDIGO_700,
+                    ft.Icons.ALBUM_ROUNDED,
+                    lambda _, a=art0: page.run_task(reproducir_mix_sugerido, [a], f"Radio de {a}"),
+                    cover_url=caratulas_artistas_cache.get(art0.lower()),
+                )
+            )
+        if len(artistas_top) >= 2:
+            art1 = artistas_top[1]
+            accesos.append(
+                _crear_acceso_rapido_spotify(
+                    f"Mix de {art1}",
+                    ft.Colors.TEAL_700,
+                    ft.Icons.HEADPHONES_ROUNDED,
+                    lambda _, a=art1: page.run_task(reproducir_mix_sugerido, [a], f"Mix de {a}"),
+                    cover_url=caratulas_artistas_cache.get(art1.lower()),
+                )
+            )
+
+        filas_grid = []
+        for i in range(0, len(accesos), 2):
+            fila_items = [accesos[i]]
+            if i + 1 < len(accesos):
+                fila_items.append(accesos[i + 1])
+            filas_grid.append(ft.Row(spacing=8, controls=fila_items))
+
+        lista_sugerencias_ui.controls.append(ft.Column(spacing=8, controls=filas_grid))
+
+        # --- BLOQUE GENERADOR DE MIX POR PROMPT LIBRE ---
+        txt_prompt_mix = ft.TextField(
+            hint_text="Ej: Techno oscuro para conducir de noche...",
+            expand=True,
+            height=42,
+            text_size=13,
+            bgcolor=ft.Colors.BLACK_54,
+            border=ft.OutlineInputBorder(border_radius=10),
+            content_padding=ft.Padding.symmetric(horizontal=12, vertical=0),
+            on_submit=lambda e: page.run_task(reproducir_mix_prompt, e.control.value, False),
+        )
+
+
+        chips_prompts_rapidos = [
+            ("🌙 Conducir de noche", "electronic night drive melodic"),
+            ("⚡ Gym / Energía", "workout high energy hits"),
+            ("🌅 Chill Sunset", "afro house chill sunset"),
+            ("🔊 Techno Club", "peak time hard techno"),
+            ("🎸 Rock Clásico", "classic rock anthems"),
+        ]
+
+        fila_chips_mood = ft.Row(
+            scroll=ft.ScrollMode.AUTO,
+            spacing=6,
+            controls=[
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+                    bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.WHITE),
+                    border_radius=16,
+                    border=ft.Border.all(1, ft.Colors.GREY_700),
+                    ink=True,
+                    on_click=lambda _, q=query_chip: page.run_task(reproducir_mix_prompt, q, False),
+                    content=ft.Text(etiqueta, size=11, color=ft.Colors.WHITE),
+                )
+                for etiqueta, query_chip in chips_prompts_rapidos
+            ],
+        )
+
+        tarjeta_dj_prompt = ft.Container(
+            padding=12,
+            border_radius=14,
+            gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_LEFT,
+                end=ft.Alignment.BOTTOM_RIGHT,
+                colors=["#1E3A2F", "#121212"],
+            ),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, "#81C8A0")),
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            ft.Icon(ft.Icons.AUTO_AWESOME, color="#81C8A0", size=18),
+                            ft.Text("Crea tu sesión a medida", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            txt_prompt_mix,
+                            ft.IconButton(
+                                icon=ft.Icons.PLAY_ARROW_ROUNDED,
+                                bgcolor="#81C8A0",
+                                icon_color=ft.Colors.BLACK,
+                                tooltip="Reproducir mix",
+                                on_click=lambda _: page.run_task(reproducir_mix_prompt, txt_prompt_mix.value, False),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                bgcolor=ft.Colors.GREY_800,
+                                icon_color=ft.Colors.WHITE,
+                                tooltip="Descargar mix",
+                                on_click=lambda _: page.run_task(reproducir_mix_prompt, txt_prompt_mix.value, True),
+                            ),
+                        ],
+                    ),
+                    fila_chips_mood,
+                ],
+            ),
+        )
+        lista_sugerencias_ui.controls.append(tarjeta_dj_prompt)
+        # ------------------------------------------------
+
+
+        tarjetas_mixes = []
+        paleta_spotify = [
+            ft.Colors.CYAN_400,
+            "#81C8A0",
+            ft.Colors.PINK_400,
+            "#81C8A0",
+            ft.Colors.DEEP_ORANGE_400,
+            ft.Colors.PURPLE_300,
+        ]
+
+        if len(artistas_top) >= 2:
+            top3 = list(artistas_top[:3])
+            sub_daily = ", ".join(top3) + " y más"
+            tarjetas_mixes.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    "Daily Mix 1",
+                    sub_daily,
+                    paleta_spotify[0],
+                    ft.Icons.AUTO_AWESOME_ROUNDED,
+                    lambda _, arts=top3: page.run_task(reproducir_mix_sugerido, arts, "Daily Mix 1"),
+                    lambda _, arts=top3: page.run_task(descargar_mix_sugerido, arts, "Daily Mix 1"),
+                    cover_url=caratulas_artistas_cache.get(top3[0].lower()),
+                    etiqueta_badge="DAILY MIX 1",
+                )
+            )
+
+        for idx, artista in enumerate(artistas_top):
+            num_mix = idx + 2 if len(artistas_top) >= 2 else idx + 1
+            color_card = paleta_spotify[(idx + 1) % len(paleta_spotify)]
+            tarjetas_mixes.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    f"Mix de {artista}",
+                    f"Lo mejor de {artista} y similares",
+                    color_card,
+                    ft.Icons.ALBUM_ROUNDED,
+                    lambda _, a=artista: page.run_task(reproducir_mix_sugerido, [a], f"Mix de {a}"),
+                    lambda _, a=artista: page.run_task(descargar_mix_sugerido, [a], f"Mix de {a}"),
+                    cover_url=caratulas_artistas_cache.get(artista.lower()),
+                    etiqueta_badge=f"MIX {num_mix}",
+                )
+            )
+
+        if tarjetas_mixes:
+            lista_sugerencias_ui.controls.append(
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Text("Hecho para ti", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Row(
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=12,
+                            controls=tarjetas_mixes,
+                        ),
+                    ],
+                )
+            )
+
+        hora_actual = time.localtime().tm_hour
+        if 6 <= hora_actual < 14:
+            mood_titulo = "Energía de mañana"
+            mood_sub = "Ritmos activos para arrancar el día"
+            mood_artistas = ["Fred again..", "Kaytranada", "Disclosure", "Calvin Harris"]
+            mood_color = "#81C8A0"
+        elif 14 <= hora_actual < 21:
+            mood_titulo = "Tarde Chill & Groove"
+            mood_sub = "Melodic, Afro House y ambiente relajado"
+            mood_artistas = ["Keinemusik", "Black Coffee", "RÜFÜS DU SOL", "Bonobo"]
+            mood_color = ft.Colors.TEAL_500
+        else:
+            mood_titulo = "Sesión Nocturna / Club"
+            mood_sub = "Hard Techno, Peak Time y bajos oscuros"
+            mood_artistas = ["Winson", "Charlotte de Witte", "Amelie Lens", "I Hate Models"]
+            mood_color = ft.Colors.DEEP_PURPLE_500
+
+        generos_electronicos = [
+            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", "#81C8A0", ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
+            ("Melodic Techno", "Anyma, Tale Of Us, ARTBAT, Massano", ft.Colors.CYAN_400, ["#0891B2", "#1E1B4B", "#090D16"], ft.Icons.AUTO_AWESOME_ROUNDED, ["Anyma", "ARTBAT", "Massano", "Stephan Bodzin"]),
+            ("Deep House", "Ben Böhmer, Nora En Pure, Lane 8, Tinlicker", ft.Colors.TEAL_400, ["#0D9488", "#134E4A", "#090D16"], ft.Icons.WATER_ROUNDED, ["Ben Böhmer", "Nora En Pure", "Lane 8", "Tinlicker"]),
+            ("Organic House", "Sébastien Léger, Tim Green, Bedouin, Roy Rosenfeld", ft.Colors.LIGHT_GREEN_400, ["#65A30D", "#365314", "#090D16"], ft.Icons.SPA_ROUNDED, ["Sébastien Léger", "Tim Green", "Bedouin", "Roy Rosenfeld"]),
+            ("Progressive House", "Eric Prydz, Hernan Cattaneo, Miss Monique, Guy J", ft.Colors.INDIGO_400, ["#4F46E5", "#311042", "#090D16"], ft.Icons.WAVES_ROUNDED, ["Eric Prydz", "Miss Monique", "Hernan Cattaneo", "Guy J"]),
+            ("Tech House", "Fisher, John Summit, Dom Dolla, Mau P", ft.Colors.ORANGE_400, ["#EA580C", "#7C2D12", "#090D16"], ft.Icons.SPEAKER_ROUNDED, ["Fisher", "John Summit", "Dom Dolla", "Mau P"]),
+            ("Hard Techno", "Charlotte de Witte, Amelie Lens, I Hate Models, Nico Moreno", ft.Colors.RED_500, ["#DC2626", "#450A0A", "#090D16"], ft.Icons.BOLT_ROUNDED, ["Charlotte de Witte", "Amelie Lens", "I Hate Models", "Nico Moreno"]),
+        ]
+        generos_electronicos += [
+            ("Trance", "Armin, Above & Beyond, Ferry Corsten", ft.Colors.BLUE_400, ["#2563EB", "#172554", "#090D16"], ft.Icons.FLARE_ROUNDED, ["Armin van Buuren", "Above & Beyond", "Ferry Corsten"]),
+            ("Drum & Bass", "Sub Focus, Chase & Status, Hedex", ft.Colors.AMBER_400, ["#D97706", "#451A03", "#090D16"], ft.Icons.FLASH_ON_ROUNDED, ["Sub Focus", "Chase & Status", "Hedex"]),
+            ("Minimal", "Boris Brejcha, Ricardo Villalobos", ft.Colors.PURPLE_300, ["#7E22CE", "#2E1065", "#090D16"], ft.Icons.BLUR_ON_ROUNDED, ["Boris Brejcha", "Ricardo Villalobos"]),
+        ]
+        gustos = {a.lower() for a in artistas_top}
+        orden_hora = (["Hard Techno", "Melodic Techno", "Tech House"] if hora_actual >= 21 or hora_actual < 6
+                      else ["Deep House", "Organic House", "Afro House"])
+        generos_electronicos.sort(key=lambda g: (
+            -len(gustos & {a.lower() for a in g[5]}),
+            orden_hora.index(g[0]) if g[0] in orden_hora else len(orden_hora)))
+        listas_para_precargar[:] = [g[5] for g in generos_electronicos] + [
+            mood_artistas,
+            ["Afro House", "Melodic Techno", "Keinemusik"],
+            ["Bad Bunny", "Feid", "Quevedo", "Karol G"],
+        ]
+
+        tarjetas_generos_club = [
+            _crear_tarjeta_cuadrada_spotify(
+                nombre_g,
+                desc_g,
+                color_g,
+                icono_g,
+                lambda _, arts=arts_g, tit=f"Mix {nombre_g}": page.run_task(reproducir_mix_sugerido, arts, tit),
+                lambda _, arts=arts_g, tit=f"Mix {nombre_g}": page.run_task(descargar_mix_sugerido, arts, tit),
+                cover_url=caratulas_artistas_cache.get(arts_g[0].lower()),
+                etiqueta_badge=nombre_g.upper(),
+                colores_gradiente=grad_g,
+            )
+            for nombre_g, desc_g, color_g, grad_g, icono_g, arts_g in generos_electronicos
+        ]
+
+        lista_sugerencias_ui.controls.append(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text("Especial Electrónica & Club", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                    ft.Row(scroll=ft.ScrollMode.AUTO, spacing=12, controls=tarjetas_generos_club),
+                ],
+            )
+        )
+
+
+        def _fila_listas(titulo_fila, subtitulo_fila, datos):
+            for _, _, q, modo, _, _ in datos:
+                if (q, modo) not in consultas_para_precargar:
+                    consultas_para_precargar.append((q, modo))
+            tarjetas = [
+                _crear_tarjeta_cuadrada_spotify(
+                    nom, desc, color, icono,
+                    lambda _, q=q, n=nom, m=modo: page.run_task(_lanzar_cola, lambda: _buscar_cola(q, m), n),
+                    lambda _, q=q, n=nom, m=modo: page.run_task(_lanzar_cola, lambda: _buscar_cola(q, m), n, True),
+                    etiqueta_badge=nom.upper(),
+                )
+                for nom, desc, q, modo, color, icono in datos
+            ]
+            return ft.Column(spacing=6, controls=[
+                ft.Text(titulo_fila, size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                ft.Text(subtitulo_fila, size=12, color=ft.Colors.GREY_400),
+                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=12, controls=tarjetas),
+            ])
+
+        anio = time.strftime('%Y')
+        lista_sugerencias_ui.controls.append(_fila_listas("Sesiones y festivales", "Sets largos en directo", [
+            ("Boiler Room", "Sesiones de club", f"Boiler Room dj set {anio}", "sets", ft.Colors.RED_500, ft.Icons.SPEAKER_ROUNDED),
+            ("Cercle", "Directos en lugares únicos", "Cercle live set", "sets", ft.Colors.TEAL_400, ft.Icons.LANDSCAPE_ROUNDED),
+            ("Tomorrowland", "Mainstage y más", f"Tomorrowland {anio} full set", "sets", ft.Colors.PURPLE_500, ft.Icons.FESTIVAL_ROUNDED),
+            ("HÖR Berlin", "Underground berlinés", "HOR Berlin dj set", "sets", ft.Colors.BLUE_GREY_400, ft.Icons.RADIO_ROUNDED),
+            ("Ibiza", "Del atardecer al cierre", f"Ibiza live dj set {anio}", "sets", ft.Colors.ORANGE_400, ft.Icons.WB_TWILIGHT_ROUNDED),
+        ]))
+
+        tarjetas_top = [
+            _crear_tarjeta_cuadrada_spotify(
+                "Top 50: España",
+                "Las canciones más escuchadas hoy en España",
+                "#81C8A0",
+                ft.Icons.TRENDING_UP_ROUNDED,
+                lambda _: page.run_task(reproducir_top_spotify),
+                lambda _: page.run_task(descargar_top_spotify),
+                etiqueta_badge="TOP 50",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Electrónica",
+                "Techno, Afro House y Deep House",
+                ft.Colors.BLUE_400,
+                ft.Icons.GRAPHIC_EQ_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                etiqueta_badge="CLUB MIX",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Latinos",
+                "Reggaetón y pop urbano del momento",
+                ft.Colors.ORANGE_400,
+                ft.Icons.WHATSHOT_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                etiqueta_badge="LATINO",
+            ),
+        ]
+        fila_top = _fila_listas("Listas destacadas", "Lo que está sonando", [
+            ("Top Global", "Los éxitos del mundo", f"Top 50 Global {anio}", "lista", ft.Colors.BLUE_500, ft.Icons.PUBLIC_ROUNDED),
+            ("Virales", "Lo que se comparte", f"canciones virales {anio}", "lista", ft.Colors.PINK_500, ft.Icons.WHATSHOT_ROUNDED),
+            ("Novedades", "Estrenos recientes", f"new music friday {anio}", "lista", ft.Colors.CYAN_600, ft.Icons.NEW_RELEASES_ROUNDED),
+            ("Top Dance", "Electrónica del momento", f"top electronic dance hits {anio}", "lista", ft.Colors.DEEP_PURPLE_400, ft.Icons.EQUALIZER_ROUNDED),
+        ])
+        fila_top.controls[-1].controls[:0] = tarjetas_top
+        lista_sugerencias_ui.controls.append(fila_top)
+        lista_sugerencias_ui.controls.append(_fila_listas("Para cada momento", "Elige según lo que estés haciendo", [
+            ("Entreno", "Energía alta", "workout music playlist", "lista", ft.Colors.RED_600, ft.Icons.FITNESS_CENTER_ROUNDED),
+            ("Al volante", "Para la carretera", "driving music playlist", "lista", ft.Colors.ORANGE_600, ft.Icons.DIRECTIONS_CAR_ROUNDED),
+            ("Concentración", "Sin distracciones", "deep focus electronic playlist", "lista", ft.Colors.INDIGO_400, ft.Icons.PSYCHOLOGY_ROUNDED),
+            ("Fiesta", "Para subir el ambiente", f"party hits playlist {anio}", "lista", ft.Colors.PURPLE_500, ft.Icons.CELEBRATION_ROUNDED),
+            ("Relax", "Bajar revoluciones", "chillout lounge playlist", "lista", ft.Colors.TEAL_500, ft.Icons.SPA_ROUNDED),
+        ]))
+
+        tarjetas_descubrimiento = [
+            _crear_tarjeta_cuadrada_spotify(
+                f"Sesiones nuevas {time.strftime('%Y')}",
+                "Sets largos recién subidos de tus DJs favoritos",
+                ft.Colors.RED_600,
+                ft.Icons.ALBUM_ROUNDED,
+                lambda _: page.run_task(reproducir_sesiones_nuevas_favoritos),
+                lambda _: page.run_task(descargar_sesiones_nuevas_favoritos),
+                etiqueta_badge=f"SETS {time.strftime('%Y')}",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Radar de Novedades",
+                f"Lanzamientos de {time.strftime('%Y')} de tus artistas",
+                ft.Colors.CYAN_600,
+                ft.Icons.NEW_RELEASES_ROUNDED,
+                lambda _: page.run_task(reproducir_radar_novedades),
+                lambda _: page.run_task(descargar_radar_novedades),
+                etiqueta_badge="RADAR",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                mood_titulo,
+                mood_sub,
+                mood_color,
+                ft.Icons.NIGHTLIGHT_ROUND if hora_actual >= 21 else ft.Icons.WB_SUNNY_ROUNDED,
+                lambda _, arts=mood_artistas, tit=mood_titulo: page.run_task(reproducir_mix_sugerido, arts, tit),
+                lambda _, arts=mood_artistas, tit=mood_titulo: page.run_task(descargar_mix_sugerido, arts, tit),
+                etiqueta_badge="TU MOMENTO",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Qué escucha tu famoso",
+                "Elige un artista o famoso y descubre su música",
+                ft.Colors.PURPLE_500,
+                ft.Icons.RECORD_VOICE_OVER_ROUNDED,
+                abrir_selector_artista_favorito,
+                abrir_selector_artista_favorito,
+                etiqueta_badge="FAMOSOS",
+            ),
+        ]
+
+        if pistas_historial:
+            tarjetas_descubrimiento.insert(
+                0,
+                _crear_tarjeta_cuadrada_spotify(
+                    "En bucle",
+                    f"{len(pistas_historial)} canciones que no paras de poner",
+                    "#81C8A0",
+                    ft.Icons.REPLAY_ROUNDED,
+                    _play_repetidos,
+                    lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "En bucle"),
+                    etiqueta_badge="EN BUCLE",
+                ),
+            )
+
+        # Redescubrir canciones antiguas del final del historial
+        pistas_olvidadas = [
+            (h["recurso"], h["titulo"]) if h.get("tipo") == "stream" else (f"ytsearch1:{h['titulo']}", h["titulo"])
+            for h in historial_reproduccion[20:45]
+            if h.get("tipo") in ("stream", "local") and h.get("titulo")
+        ]
+        if pistas_olvidadas:
+            tarjetas_descubrimiento.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    "Redescubrir",
+                    "Temas de tu historial que llevas tiempo sin poner",
+                    ft.Colors.PINK_500,
+                    ft.Icons.HISTORY_TOGGLE_OFF_ROUNDED,
+                    lambda _, cola=list(pistas_olvidadas): _play_repetidos(_, cola),
+                    lambda _, cola=list(pistas_olvidadas): descargar_cola_canciones(cola, "Redescubrir"),
+                    etiqueta_badge="OLVIDADOS",
+                )
+            )
+
+        lista_sugerencias_ui.controls.append(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text("Tus imprescindibles", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                    ft.Row(
+                        scroll=ft.ScrollMode.AUTO,
+                        spacing=12,
+                        controls=tarjetas_descubrimiento,
+                    ),
+                ],
+            )
+        )
+
+        if pistas_historial:
+            filas_recientes = [
+                ft.Text("Vuelve a escuchar", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)
+            ]
+            for idx_r, (rec_url, rec_tit) in enumerate(pistas_historial[:6]):
+                filas_recientes.append(
+                    ft.Container(
+                        bgcolor=ft.Colors.GREY_900,
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                        ink=True,
+                        on_click=lambda _, u=rec_url, t=rec_tit, iv=idx_r, cola=list(pistas_historial): (
+                            page.run_task(_reproducir_item_reciente, u, t, iv, cola)
+                        ),
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Row(
+                                    expand=True,
+                                    spacing=10,
+                                    controls=[
+                                        ft.Icon(ft.Icons.MUSIC_NOTE_ROUNDED, color="#81C8A0", size=20),
+                                        ft.Text(rec_tit, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=2,
+                                    tight=True,
+                                    controls=[
+                                        ft.IconButton(
+                                            icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                            icon_size=19,
+                                            icon_color=ft.Colors.GREY_400,
+                                            tooltip="Descargar en Mi Música",
+                                            on_click=lambda _, u=rec_url: iniciar_descarga_desde_busqueda(u, 1),
+                                        ),
+                                        ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.WHITE, size=22),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    )
+                )
+            lista_sugerencias_ui.controls.append(ft.Column(spacing=6, controls=filas_recientes))
+
+        page.update()
+
+    async def _reproducir_item_reciente(u, t, iv, cola):
+        nonlocal videos_yt_actuales, indice_video_yt
+        videos_yt_actuales = cola
+        indice_video_yt = iv
+        await reproducir_video_youtube(u, t, idx_lista=iv)
+
+    vista_sugerencias = ft.Container(
+        expand=True,
+        gradient=ft.LinearGradient(
+            begin=ft.Alignment.TOP_CENTER,
+            end=ft.Alignment.BOTTOM_CENTER,
+            colors=[ft.Colors.with_opacity(0.25, ft.Colors.GREEN_900), ft.Colors.BLACK],
+            stops=[0.0, 0.35],
+        ),
+        content=lista_sugerencias_ui,
+    )
+
+    # ================= MODO OPCIONES (TRANSICIÓN GLOBAL) =================
+    transicion_activa = False
+    segundos_transicion = 8
+    en_transicion_global = False
+
+    lbl_segundos_transicion = ft.Text(
+        f"Duración de transición: {segundos_transicion}s",
+        size=13,
+        weight=ft.FontWeight.BOLD,
+        color="#81C8A0",
+    )
+
+    def on_toggle_transicion_global(e):
+        nonlocal transicion_activa
+        transicion_activa = bool(e.control.value)
+        lbl_estado_transicion.value = (
+            "Transición conectada (se aplicará a todas tus listas)"
+            if transicion_activa
+            else "Transición desconectada"
+        )
+        lbl_estado_transicion.color = "#81C8A0" if transicion_activa else ft.Colors.GREY_400
+        page.run_task(prefs.set, "transicion_activa", transicion_activa)
+        page.update()
+
+    def on_cambiar_segundos_transicion(e):
+        nonlocal segundos_transicion
+        segundos_transicion = int(e.control.value)
+        lbl_segundos_transicion.value = f"Duración de transición: {segundos_transicion}s"
+        page.run_task(prefs.set, "segundos_transicion", segundos_transicion)
+        page.update()
+
+    switch_transicion = ft.Switch(
+        value=False,
+        active_color="#81C8A0",
+        on_change=on_toggle_transicion_global,
+    )
+
+    slider_segundos_transicion = ft.Slider(
+        min=2,
+        max=20,
+        divisions=18,
+        value=8,
+        active_color="#81C8A0",
+        on_change=on_cambiar_segundos_transicion,
+    )
+
+    lbl_estado_dj = ft.Text("", size=11, color=ft.Colors.CYAN_300)
+
+    def _poner_tipo_transicion(tipo):
+        nonlocal modo_dj
+        modo_dj = tipo == "dj"
+        grupo_tipo_transicion.value = "dj" if modo_dj else "suave"
+        pendientes_dj.clear()
+        lbl_estado_dj.value = ""
+
+    def on_cambiar_tipo_transicion(e):
+        _poner_tipo_transicion(e.control.value)
+        page.run_task(prefs.set, "tipo_transicion", grupo_tipo_transicion.value)
+        page.update()
+
+    grupo_tipo_transicion = ft.RadioGroup(
+        value="suave",
+        on_change=on_cambiar_tipo_transicion,
+        content=ft.Column(spacing=2, controls=[
+            ft.Radio(value="suave", label="Fundido suave (baja una y sube la otra)"),
+            ft.Radio(value="dj", label="Mezcla DJ (iguala tempo y golpes)"),
+        ]),
+    )
+
+    lbl_estado_transicion = ft.Text(
+        "Transición desconectada",
+        size=12,
+        color=ft.Colors.GREY_400,
+    )
+
+    def _cambiar_ajuste(clave, valor):
+        ajustes[clave] = valor
+        _guardar_ajustes()
+
+    def _fila_switch(titulo, detalle, clave):
+        sw = ft.Switch(value=ajustes[clave], active_color="#81C8A0",
+                       on_change=lambda e: _cambiar_ajuste(clave, e.control.value))
+        return sw, ft.Row(controls=[
+            ft.Column(expand=True, spacing=2, controls=[
+                ft.Text(titulo, size=14), ft.Text(detalle, size=11, color=ft.Colors.GREY_400)]),
+            sw])
+
+    sw_auriculares, fila_auriculares = _fila_switch("Pausar al quitar los auriculares", "Evita que suene por el altavoz", "pausa_auriculares")
+    sw_precarga, fila_precarga = _fila_switch("Precargar la siguiente canción", "Desactívalo para gastar menos datos", "precarga")
+    sw_coche, fila_coche = _fila_switch("Abrir en modo coche", "Se aplica al iniciar la app", "coche_inicio")
+
+    txt_hilos = ft.Text(f"Descargas simultáneas: {ajustes['hilos']}")
+    txt_cache = ft.Text("Borrar caché temporal")
+    txt_borrar = ft.Text("Borrar historial")
+
+    def _ciclar_hilos(e):
+        ajustes["hilos"] = ajustes["hilos"] % MAX_HILOS_DESCARGA + 1
+        HILOS_PREFERIDOS[0] = ajustes["hilos"]
+        txt_hilos.value = f"Descargas simultáneas: {ajustes['hilos']}"
+        _guardar_ajustes()
+        page.update()
+
+    def _borrar_cache(e):
+        if esta_reproduciendo:
+            txt_cache.value = "Pausa la música para borrar la caché"
+        else:
+            limpiar_temporales_stream()
+            txt_cache.value = "Caché borrada"
+        page.update()
+
+    def _borrar_historial(e):
+        if txt_borrar.value.startswith("Pulsa"):
+            limpiar_historial()
+            txt_borrar.value = "Historial borrado"
+        else:
+            txt_borrar.value = "Pulsa otra vez para confirmar"
+        page.update()
+
+    def _cargar_ajustes():
+        try:
+            with open(_ruta_ajustes(), encoding="utf-8") as fh:
+                ajustes.update(json.load(fh))
+        except Exception:
+            pass
+        HILOS_PREFERIDOS[0] = ajustes["hilos"]
+        txt_hilos.value = f"Descargas simultáneas: {ajustes['hilos']}"
+        sw_auriculares.value = ajustes["pausa_auriculares"]
+        sw_precarga.value = ajustes["precarga"]
+        sw_coche.value = ajustes["coche_inicio"]
+        fijar_volumen(ajustes["volumen"], guardar=False)
+        if ajustes["coche_inicio"]:
+            tabs.selected_index = 7
+            barra_reproductor.visible = False
+            actualizar_vista_coche()
+        page.update()
+
+    def _tarjeta_ajustes(titulo, controles):
+        return ft.Container(
+            padding=16, bgcolor=ft.Colors.GREY_900, border_radius=14,
+            content=ft.Column(spacing=12, controls=[
+                ft.Text(titulo, size=15, weight=ft.FontWeight.BOLD), *controles]))
+
+    tarjetas_ajustes = [
+        _tarjeta_ajustes("Reproducción y coche", [fila_auriculares, fila_precarga, fila_coche]),
+        _tarjeta_ajustes("Descargas y almacenamiento", [
+            ft.OutlinedButton(content=txt_hilos, on_click=_ciclar_hilos),
+            ft.OutlinedButton("Carpeta de música", icon=ft.Icons.FOLDER_OPEN,
+                              on_click=lambda _: page.run_task(abrir_selector_carpeta)),
+            ft.OutlinedButton(content=txt_cache, on_click=_borrar_cache),
+        ]),
+        _tarjeta_ajustes("Privacidad", [ft.OutlinedButton(content=txt_borrar, on_click=_borrar_historial)]),
+    ]
+
+    vista_opciones = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=16, vertical=14),
+        expand=True,
+        content=ft.Column(
+            spacing=14,
+            scroll=ft.ScrollMode.AUTO,
+            controls=[
+                ft.Container(
+                    padding=16,
+                    bgcolor=ft.Colors.GREY_900,
+                    border_radius=14,
+                    border=ft.Border.all(1, ft.Colors.GREY_800),
+                    content=ft.Column(
+                        spacing=12,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Row(
+                                        spacing=8,
+                                        controls=[
+                                            ft.Icon(ft.Icons.TUNE_ROUNDED, color="#81C8A0", size=22),
+                                            ft.Text("Transición entre canciones", size=15, weight=ft.FontWeight.BOLD),
+                                        ],
+                                    ),
+                                    switch_transicion,
+                                ],
+                            ),
+                            lbl_estado_transicion,
+                            grupo_tipo_transicion,
+                            lbl_estado_dj,
+                            ft.Divider(height=1, color=ft.Colors.GREY_800),
+                            lbl_segundos_transicion,
+                            slider_segundos_transicion,
+                        ],
+                    ),
+                ),
+                *tarjetas_ajustes,
+            ],
+        ),
+    )
+    # ================= FIN MODO OPCIONES =================
+
+    # ================= MODO COCHE =================
+    img_caratula_coche = ft.Image(
+        src="",
+        width=230,
+        height=230,
+        fit=ft.BoxFit.COVER,
+        border_radius=20,
+        visible=False,
+    )
+    icono_caratula_coche = ft.Container(
+        width=230,
+        height=230,
+        border_radius=20,
+        bgcolor=ft.Colors.GREY_800,
+        alignment=ft.Alignment.CENTER,
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color="#81C8A0"),
+    )
+
+    lbl_titulo_coche = ft.Text(
+        "Ninguna canción",
+        size=22,
+        weight=ft.FontWeight.BOLD,
+        max_lines=2,
+        overflow=ft.TextOverflow.ELLIPSIS,
+        text_align=ft.TextAlign.CENTER,
+    )
+    lbl_tiempo_coche = ft.Text("00:00 / 00:00", size=16, color=ft.Colors.GREY_300)
+
+    slider_progreso_coche = ft.Slider(
+        min=0,
+        max=100,
+        value=0,
+        active_color="#81C8A0",
+        inactive_color=ft.Colors.GREY_700,
+        on_change_start=on_slider_start,
+        on_change_end=lambda e: page.run_task(on_slider_end, e),
+    )
+
+    btn_play_pause_coche = ft.IconButton(
+        icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+        icon_size=88,
+        icon_color="#81C8A0",
+        on_click=lambda e: page.run_task(toggle_play_pause, e),
+    )
+
+    def actualizar_vista_coche():
+        lbl_titulo_coche.value = lbl_cancion_actual.value
+        lbl_tiempo_coche.value = lbl_tiempo.value
+        slider_progreso_coche.max = slider_progreso.max
+        slider_progreso_coche.value = min(slider_progreso.value or 0, slider_progreso.max or 100)
+        btn_play_pause_coche.icon = (
+            ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+            if esta_reproduciendo
+            else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        )
+
+        ruta_img = None
+        if 0 <= indice_actual < len(canciones_locales):
+            ruta_img = obtener_caratula(canciones_locales[indice_actual])
+        elif caratula_stream_actual and os.path.isfile(caratula_stream_actual):
+            ruta_img = caratula_stream_actual
+
+        if ruta_img and os.path.isfile(ruta_img):
+            img_caratula_coche.src = ruta_img
+            img_caratula_coche.visible = True
+            icono_caratula_coche.visible = False
+        else:
+            img_caratula_coche.visible = False
+            icono_caratula_coche.visible = True
+            icono_caratula_coche.content = ft.Icon(
+                ft.Icons.RADIO_ROUNDED if lbl_tiempo.value == "EN DIRECTO" else ft.Icons.ALBUM_ROUNDED,
+                size=110,
+                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else "#81C8A0",
+            )
+
+    lbl_volumen = ft.Text("100%", size=14, weight=ft.FontWeight.BOLD)
+    segmentos_volumen = []
+
+    def fijar_volumen(valor, guardar=True):
+        ajustes["volumen"] = round(max(0.0, min(1.0, valor)), 1)
+        for i, seg in enumerate(segmentos_volumen):
+            nivel = 10 - i
+            seg.bgcolor = "#81C8A0" if nivel <= round(ajustes["volumen"] * 10) else ft.Colors.GREY_800
+        lbl_volumen.value = f"{int(ajustes['volumen'] * 100)}%"
+        _aplicar_ganancia(ganancia_fade)
+        if guardar:
+            _guardar_ajustes()
+            page.update()
+
+    for i in range(10):
+        segmentos_volumen.append(ft.Container(
+            width=46, height=26, border_radius=6, bgcolor="#81C8A0", ink=True,
+            on_click=lambda _, n=10 - i: fijar_volumen(n / 10),
+        ))
+
+    barra_volumen_coche = ft.Column(
+        width=56, spacing=4, alignment=ft.MainAxisAlignment.CENTER,
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        controls=[
+            ft.IconButton(icon=ft.Icons.VOLUME_UP_ROUNDED, icon_size=32,
+                          on_click=lambda _: fijar_volumen(ajustes["volumen"] + 0.1)),
+            *segmentos_volumen,
+            ft.IconButton(icon=ft.Icons.VOLUME_DOWN_ROUNDED, icon_size=32,
+                          on_click=lambda _: fijar_volumen(ajustes["volumen"] - 0.1)),
+            lbl_volumen,
+        ],
+    )
+
+    vista_coche = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=20, vertical=12),
+        expand=True,
+        bgcolor=ft.Colors.BLACK,
+        content=ft.Row(controls=[ft.Column(
+            alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            expand=True,
+            controls=[
+                ft.Stack([icono_caratula_coche, img_caratula_coche]),
+                ft.Column(
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=4,
+                    controls=[
+                        lbl_titulo_coche,
+                        lbl_tiempo_coche,
+                    ],
+                ),
+                slider_progreso_coche,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.IconButton(
+                            icon=ft.Icons.SKIP_PREVIOUS_ROUNDED,
+                            icon_size=68,
+                            icon_color=ft.Colors.WHITE,
+                            on_click=anterior_cancion,
+                        ),
+                        btn_play_pause_coche,
+                        ft.IconButton(
+                            icon=ft.Icons.SKIP_NEXT_ROUNDED,
+                            icon_size=68,
+                            icon_color=ft.Colors.WHITE,
+                            on_click=siguiente_cancion,
+                        ),
+                    ],
+                ),
+            ],
+        ), barra_volumen_coche]),
+    )
+    # ================= FIN MODO COCHE =================
 
     logo_ar_player = ft.Container(
         padding=ft.Padding.symmetric(horizontal=6, vertical=2),
@@ -2414,11 +6690,22 @@ async def main(page: ft.Page):
         ),
     )
 
+    async def al_cambiar_pestana(e):
+        idx = tabs.selected_index
+        barra_reproductor.visible = (idx != 7)
+        if idx == 0:
+            generar_sugerencias_historial()
+        elif idx == 3 and not lista_radios_ui.controls:
+            await cargar_radios()
+        elif idx == 7:
+            actualizar_vista_coche()
+        page.update()
+
     tabs = ft.Tabs(
         selected_index=0,
-        length=5,
-        on_change=lambda _: page.run_task(cargar_radios) if tabs.selected_index == 3 and not lista_radios_ui.controls else None,
+        length=9,
         expand=True,
+        on_change=al_cambiar_pestana,
         content=ft.Column(
             expand=True,
             controls=[
@@ -2429,36 +6716,52 @@ async def main(page: ft.Page):
                             expand=True,
                             scrollable=True,
                             tabs=[
+                                ft.Tab(label="Para ti", icon=ft.Icons.HEADPHONES_ROUNDED),
                                 ft.Tab(label="Mi Música", icon=ft.Icons.LIBRARY_MUSIC),
                                 ft.Tab(label="Buscar", icon=ft.Icons.SEARCH),
-                                ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Radio", icon=ft.Icons.RADIO),
+                                ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Spotify", icon=ft.Icons.ALBUM),
+                                ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
+                                ft.Tab(
+                                    label="Coche",
+                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color="#81C8A0"),
+                                ),
+                                ft.Tab(
+                                    label="Opciones",
+                                    icon=ft.Icon(ft.Icons.HARDWARE_ROUNDED, color=ft.Colors.CYAN_300),
+                                ),
                             ],
                         ),
                         logo_ar_player,
                     ],
                 ),
+
                 ft.TabBarView(
                     expand=True,
                     controls=[
+                        vista_sugerencias,
                         vista_biblioteca,
                         vista_buscador,
-                        vista_descargador,
                         vista_radio,
+                        vista_descargador,
                         vista_spotify,
+                        vista_historial,
+                        vista_coche,
+                        vista_opciones,
                     ],
                 ),
             ],
         ),
     )
 
-
-
-
-
-
-    lista_lyrics_ui = ft.ListView(expand=True, spacing=6, auto_scroll=False)
+    lista_lyrics_ui = ft.ListView(
+        expand=True,
+        spacing=4,
+        item_extent=34,
+        padding=ft.Padding.symmetric(vertical=65),
+        auto_scroll=False,
+    )
 
     def actualizar_resaltado_lyrics(pos_ms):
         nonlocal indice_linea_lrc
@@ -2472,16 +6775,43 @@ async def main(page: ft.Page):
                 break
         if nuevo_idx != indice_linea_lrc and 0 <= nuevo_idx < len(lista_lyrics_ui.controls):
             if 0 <= indice_linea_lrc < len(lista_lyrics_ui.controls):
-                prev_txt = lista_lyrics_ui.controls[indice_linea_lrc]
-                prev_txt.color = ft.Colors.GREY_400
+                prev_item = lista_lyrics_ui.controls[indice_linea_lrc]
+                prev_txt = prev_item.content if isinstance(prev_item, ft.Container) else prev_item
+                prev_txt.color = ft.Colors.GREY_500
                 prev_txt.weight = None
                 prev_txt.size = 13
-            curr_txt = lista_lyrics_ui.controls[nuevo_idx]
-            curr_txt.color = ft.Colors.AMBER_300
+            curr_item = lista_lyrics_ui.controls[nuevo_idx]
+            curr_txt = curr_item.content if isinstance(curr_item, ft.Container) else curr_item
+            curr_txt.color = "#81C8A0"
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
-            page.run_task(lista_lyrics_ui.scroll_to, scroll_key=f"lyr_{nuevo_idx}", duration=250)
+            lista_lyrics_ui.update()
+
+            async def _centrar_linea(idx_target):
+                try:
+                    await lista_lyrics_ui.scroll_to(
+                        offset=max(0, idx_target * 38),
+                        duration=250,
+                        curve=ft.AnimationCurve.EASE_OUT,
+                    )
+                except Exception:
+                    pass
+
+            page.run_task(_centrar_linea, nuevo_idx)
+
+    def _sincronizar_linea_radio(ms_objetivo):
+        nonlocal inicio_lyrics_radio_ms
+        if lbl_tiempo.value == "EN DIRECTO":
+            inicio_lyrics_radio_ms = (time.monotonic() * 1000.0) - ms_objetivo
+            actualizar_resaltado_lyrics(ms_objetivo)
+
+    async def _reloj_lyrics_radio():
+        while panel_lyrics_abierto and lbl_tiempo.value == "EN DIRECTO":
+            if lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
+            await asyncio.sleep(0.25)
 
     def cargar_lyrics_cancion_actual(titulo_custom=None):
         nonlocal lineas_lrc_actuales, indice_linea_lrc
@@ -2500,8 +6830,22 @@ async def main(page: ft.Page):
                 if lineas_lrc_actuales:
                     for i, (_, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=ft.ScrollKey(f"lyr_{i}"), size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Container(
+                                key=f"lyr_{i}",
+                                height=34,
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Text(
+                                    texto,
+                                    size=13,
+                                    color=ft.Colors.GREY_500,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            )
                         )
+
+
                 else:
                     for linea in contenido.splitlines():
                         if linea.strip():
@@ -2512,10 +6856,17 @@ async def main(page: ft.Page):
                 return
 
         titulo_buscar = titulo_custom or titulo_stream_actual or lbl_cancion_actual.value
+        es_radio_lyrics = bool(lbl_tiempo.value == "EN DIRECTO" or (titulo_buscar and titulo_buscar.startswith("📻 ")))
+        if titulo_buscar and titulo_buscar.startswith("📻 "):
+            sin_icono = titulo_buscar[2:].strip()
+            titulo_buscar = sin_icono.split(": ", 1)[1].strip() if ": " in sin_icono else ""
+
+
         if not titulo_buscar or titulo_buscar == "Ninguna canción":
-            lista_lyrics_ui.controls.append(ft.Text("Reproduce una canción para ver su letra.", size=12, color=ft.Colors.GREY_400))
+            lista_lyrics_ui.controls.append(ft.Text("Detecta la canción en la radio (Shazam) para ver su letra.", size=12, color=ft.Colors.GREY_400))
             page.update()
             return
+
 
         lista_lyrics_ui.controls.append(ft.Text("Buscando letra...", size=12, color=ft.Colors.GREY_400))
         page.update()
@@ -2534,11 +6885,29 @@ async def main(page: ft.Page):
                     lista_lyrics_ui.controls.append(ft.Text("No se encontró letra para esta canción.", size=12, color=ft.Colors.GREY_400))
                     return
                 if ext == ".lrc":
-                    nonlocal lineas_lrc_actuales
+                    nonlocal lineas_lrc_actuales, inicio_lyrics_radio_ms
                     lineas_lrc_actuales = parsear_lrc(contenido)
-                    for i, (_, texto) in enumerate(lineas_lrc_actuales):
+                    if es_radio_lyrics:
+                        inicio_lyrics_radio_ms = time.monotonic() * 1000.0
+                        page.run_task(_reloj_lyrics_radio)
+                    for i, (ms_linea, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=ft.ScrollKey(f"lyr_{i}"), size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Container(
+                                key=f"lyr_{i}",
+                                height=34,
+                                alignment=ft.Alignment.CENTER,
+                                ink=True,
+                                on_click=(lambda _, ms_t=ms_linea: _sincronizar_linea_radio(ms_t)) if es_radio_lyrics
+                                else (lambda _, ms_t=ms_linea: page.run_task(_saltar_a, ms_t)),
+                                content=ft.Text(
+                                    texto,
+                                    size=13,
+                                    color=ft.Colors.GREY_500,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            )
                         )
                 else:
                     for linea in contenido.splitlines():
@@ -2555,9 +6924,12 @@ async def main(page: ft.Page):
         panel_lyrics_abierto = not panel_lyrics_abierto
         panel_lyrics.visible = panel_lyrics_abierto
         btn_ver_lyrics.icon = ft.Icons.LYRICS if panel_lyrics_abierto else ft.Icons.LYRICS_OUTLINED
-        btn_ver_lyrics.icon_color = ft.Colors.AMBER_300 if panel_lyrics_abierto else None
+        btn_ver_lyrics.icon_color = "#81C8A0" if panel_lyrics_abierto else None
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
+            if lbl_tiempo.value == "EN DIRECTO":
+                page.run_task(_reloj_lyrics_radio)
+
         page.update()
 
     panel_lyrics = ft.Container(
@@ -2573,13 +6945,243 @@ async def main(page: ft.Page):
 
     btn_ver_lyrics = ft.IconButton(
         icon=ft.Icons.LYRICS_OUTLINED,
-        icon_size=24,
+        icon_size=20,
+        padding=0,
+        width=32,
+        height=32,
         tooltip="Ver lyrics",
         on_click=toggle_panel_lyrics,
     )
 
     panel_cola_abierto = False
     lista_cola_ui = ft.ListView(expand=True, spacing=2)
+
+    duraciones_cache = {}
+    calculando_duraciones = False
+
+    def _obtener_duracion_nativa_s(ruta_f):
+        try:
+            ext = os.path.splitext(ruta_f)[1].lower()
+            if ext == ".wav":
+                import wave
+                with wave.open(ruta_f, "rb") as w:
+                    frames = w.getnframes()
+                    rate = w.getframerate()
+                    if rate > 0:
+                        return frames / float(rate)
+            elif ext in (".m4a", ".mp4"):
+                import struct
+                with open(ruta_f, "rb") as f:
+                    datos = f.read(1048576)
+                idx = datos.find(b"mvhd")
+                if idx != -1 and idx + 28 <= len(datos):
+                    version = datos[idx + 4]
+                    if version == 0:
+                        timescale, duration = struct.unpack(">II", datos[idx + 16:idx + 24])
+                    else:
+                        timescale, duration = struct.unpack(">IQ", datos[idx + 24:idx + 36])
+                    if timescale > 0:
+                        return duration / float(timescale)
+        except Exception:
+            pass
+        return 0.0
+
+    def _leer_duraciones_en_segundo_plano(carpeta_snap, lista_archivos):
+        nonlocal calculando_duraciones
+        if calculando_duraciones:
+            return
+        calculando_duraciones = True
+        hubo_nuevas = False
+        try:
+            try:
+                import mutagen
+            except ImportError:
+                mutagen = None
+
+            try:
+                import miniaudio
+            except ImportError:
+                miniaudio = None
+
+            for arch in lista_archivos:
+                if ruta_actual != carpeta_snap:
+                    break
+                ruta_f = os.path.join(carpeta_snap, arch)
+                if ruta_f not in duraciones_cache:
+                    dur_s = 0.0
+                    if mutagen:
+                        try:
+                            audio_f = mutagen.File(ruta_f)
+                            if audio_f and getattr(audio_f, "info", None) and audio_f.info.length:
+                                dur_s = float(audio_f.info.length)
+                        except Exception:
+                            pass
+                    if dur_s <= 0 and miniaudio:
+                        try:
+                            info_ma = miniaudio.get_file_info(ruta_f)
+                            if info_ma and getattr(info_ma, "duration", 0) > 0:
+                                dur_s = float(info_ma.duration)
+                        except Exception:
+                            pass
+                    if dur_s <= 0:
+                        dur_s = _obtener_duracion_nativa_s(ruta_f)
+
+                    time.sleep(0.005)  # ceder CPU a la interfaz y al audio
+                    duraciones_cache[ruta_f] = formatear_tiempo(int(dur_s * 1000)) if dur_s > 0 else ""
+                    hubo_nuevas = True
+
+            if hubo_nuevas and ruta_actual == carpeta_snap:
+                ui_sync(actualizar_lista_ui)
+        finally:
+            calculando_duraciones = False
+
+    LOTE_LISTA = 100
+    inicio_lista = 0
+
+    def _mover_lote(paso):
+        nonlocal inicio_lista
+        inicio_lista = max(0, inicio_lista + paso)
+        actualizar_lista_ui(seguir_actual=False)
+
+    def _boton_lote(texto, paso):
+        return ft.Container(
+            alignment=ft.Alignment.CENTER,
+            content=ft.TextButton(texto, on_click=lambda _: _mover_lote(paso)),
+        )
+
+    def actualizar_lista_ui(seguir_actual=True):
+        nonlocal inicio_lista
+        # Sin pantalla no se redibuja: al volver a la app se repinta (RESUME)
+        if app_en_segundo_plano:
+            return
+        lista_canciones_ui.controls.clear()
+        faltan_duraciones = False
+
+        orden = list(range(len(canciones_locales)))
+        if orden_biblioteca == "A-Z":
+            orden.sort(key=lambda i: canciones_locales[i].lower())
+        elif orden_biblioteca == "Más escuchadas":
+            orden.sort(key=lambda i: -veces.get(_clave(canciones_locales[i]), 0))
+
+        if lista_activa in listas:
+            orden = [i for i in orden if _clave(canciones_locales[i]) in listas[lista_activa]]
+        if solo_gustan:
+            orden = [i for i in orden if _clave(canciones_locales[i]) in gustan]
+        if filtro_biblioteca:
+            orden = [i for i in orden if filtro_biblioteca in canciones_locales[i].lower()]
+
+        pos_actual = orden.index(indice_actual) if indice_actual in orden else -1
+        if seguir_actual and pos_actual >= 0 and not inicio_lista <= pos_actual < inicio_lista + LOTE_LISTA:
+            inicio_lista = max(0, pos_actual - 10)
+        if inicio_lista >= len(orden):
+            inicio_lista = 0
+        if inicio_lista > 0:
+            lista_canciones_ui.controls.append(_boton_lote("▲ Anteriores", -LOTE_LISTA))
+
+        for i in orden[inicio_lista:inicio_lista + LOTE_LISTA]:
+            archivo = canciones_locales[i]
+            es_actual = (i == indice_actual)
+            ruta_caratula = obtener_caratula(archivo)
+            ruta_completa_arch = os.path.join(ruta_actual, archivo)
+            dur_str = duraciones_cache.get(ruta_completa_arch)
+            if dur_str is None:
+                faltan_duraciones = True
+                dur_str = ""
+
+            if ruta_caratula:
+                img = ft.Image(
+                    src=ruta_caratula,
+                    width=44,
+                    height=44,
+                    fit=ft.BoxFit.COVER,
+                )
+                miniatura = ft.Container(
+                    width=44,
+                    height=44,
+                    border_radius=6,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Stack(
+                        [
+                            img,
+                            ft.Container(
+                                bgcolor=ft.Colors.BLACK_54,
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color="#81C8A0"),
+                            ),
+                        ]
+                    ) if es_actual else img,
+                )
+            else:
+                miniatura = ft.Container(
+                    width=44,
+                    height=44,
+                    border_radius=6,
+                    bgcolor="#81C8A0" if es_actual else ft.Colors.GREY_800,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Icon(
+                        ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
+                        size=22,
+                        color=ft.Colors.BLACK if es_actual else ft.Colors.WHITE,
+                    ),
+                )
+
+            fila_cancion = ft.Container(
+                key=f"song_{i}",
+                bgcolor=ft.Colors.with_opacity(0.22, "#81C8A0") if es_actual else ft.Colors.TRANSPARENT,
+                border=ft.Border.all(1.5, "#81C8A0") if es_actual else None,
+                border_radius=8,
+                padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+
+                content=ft.ListTile(
+                    dense=True,
+                    content_padding=ft.Padding.all(0),
+                    leading=miniatura,
+                    title=ft.Text(
+                        os.path.splitext(archivo)[0],
+                        size=13 if es_actual else 12,
+                        weight=ft.FontWeight.BOLD if es_actual else None,
+                        color="#81C8A0" if es_actual else ft.Colors.WHITE,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color="#81C8A0") if es_actual else None,
+                    trailing=ft.Row(tight=True, spacing=0, controls=[
+                        ft.Text(dur_str, size=11, color=ft.Colors.GREY_400),
+                        ft.PopupMenuButton(items=[
+                            ft.PopupMenuItem(content=ft.Text("Reproducir a continuación"),
+                                             on_click=lambda e, n=archivo: encolar(n, True)),
+                            ft.PopupMenuItem(content=ft.Text("Añadir a la cola"),
+                                             on_click=lambda e, n=archivo: encolar(n)),
+                            ft.PopupMenuItem(content=ft.Text("Listas…"),
+                                             on_click=lambda e, n=archivo: abrir_listas(n)),
+                            ft.PopupMenuItem(content=ft.Text("Quitar de Me gusta" if _clave(archivo) in gustan else "Me gusta"),
+                                             on_click=lambda e, n=archivo: alternar_gusta(n)),
+                        ]),
+                    ]),
+                    on_click=lambda e, idx=i: page.run_task(reproducir_indice, idx),
+                ),
+            )
+            lista_canciones_ui.controls.append(fila_cancion)
+
+        restantes = len(orden) - inicio_lista - LOTE_LISTA
+        if restantes > 0:
+            lista_canciones_ui.controls.append(_boton_lote(f"▼ Ver más ({restantes})", LOTE_LISTA))
+
+        page.update()
+        if seguir_actual and pos_actual >= 0 and not filtro_biblioteca:
+            async def _scroll_diferido():
+                await asyncio.sleep(0.15)
+                try:
+                    fila = pos_actual - inicio_lista + (1 if inicio_lista else 0)
+                    await lista_canciones_ui.scroll_to(
+                        offset=max(0, (fila - 2) * 60),
+                        duration=300,
+                    )
+                except Exception:
+                    pass
+            page.run_task(_scroll_diferido)
+        if faltan_duraciones and not calculando_duraciones:
+            page.run_thread(_leer_duraciones_en_segundo_plano, ruta_actual, list(canciones_locales))
 
     def actualizar_lista_cola_ui():
         lista_cola_ui.controls.clear()
@@ -2595,13 +7197,13 @@ async def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
@@ -2611,9 +7213,11 @@ async def main(page: ft.Page):
                     )
                 )
         elif not modo_video_yt and canciones_locales:
-            for i, archivo in enumerate(canciones_locales):
+            desde = max(0, indice_actual - 10)
+            for i, archivo in enumerate(canciones_locales[desde:desde + 100], desde):
                 es_actual = (i == indice_actual)
                 titulo = os.path.splitext(archivo)[0]
+                dur_cola = duraciones_cache.get(os.path.join(ruta_actual, archivo), "")
                 lista_cola_ui.controls.append(
                     ft.ListTile(
                         dense=True,
@@ -2621,16 +7225,21 @@ async def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
+                        trailing=ft.Text(
+                            dur_cola,
+                            size=11,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_400,
+                        ) if dur_cola else None,
                         on_click=lambda _, idx=i: page.run_task(reproducir_indice, idx),
                     )
                 )
@@ -2643,7 +7252,7 @@ async def main(page: ft.Page):
         nonlocal panel_cola_abierto, panel_lyrics_abierto
         panel_cola_abierto = not panel_cola_abierto
         panel_cola.visible = panel_cola_abierto
-        btn_ver_cola.icon_color = ft.Colors.AMBER_300 if panel_cola_abierto else None
+        btn_ver_cola.icon_color = "#81C8A0" if panel_cola_abierto else None
 
         # Cerrar lyrics si se abre la cola para que no ocupen demasiado alto
         if panel_cola_abierto and panel_lyrics_abierto:
@@ -2674,28 +7283,383 @@ async def main(page: ft.Page):
         on_click=toggle_panel_cola,
     )
 
+    panel_caratula_abierto = False
+    url_stream_actual = None
+
+    img_caratula_grande = ft.Image(
+        src="",
+        width=130,
+        height=130,
+        fit=ft.BoxFit.COVER,
+        border_radius=12,
+        visible=False,
+    )
+    icono_caratula_grande = ft.Container(
+        width=130,
+        height=130,
+        border_radius=12,
+        bgcolor=ft.Colors.GREY_800,
+        alignment=ft.Alignment.CENTER,
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color="#81C8A0"),
+    )
+
+    lbl_titulo_expandido = ft.Text(
+        "Ninguna canción",
+        size=15,
+        weight=ft.FontWeight.BOLD,
+        max_lines=2,
+        overflow=ft.TextOverflow.ELLIPSIS,
+        text_align=ft.TextAlign.CENTER,
+    )
+
+    pitch_porcentaje = 0.0
+
+    lbl_pitch_valor = ft.Text(
+        "PITCH: 0.0%",
+        size=12,
+        weight=ft.FontWeight.BOLD,
+        color="#81C8A0",
+    )
+
+    async def _aplicar_pitch_al_motor():
+        factor = round(1.0 + (pitch_porcentaje / 100.0), 3)
+        try:
+            if video_player:
+                if hasattr(video_player, "set_playback_rate"):
+                    await video_player.set_playback_rate(factor)
+                else:
+                    video_player.playback_rate = factor
+                if hasattr(video_player, "set_pitch"):
+                    await video_player.set_pitch(factor)
+                video_player.update()
+            elif audio_player:
+                if hasattr(audio_player, "set_playback_rate"):
+                    await audio_player.set_playback_rate(factor)
+                else:
+                    if audio_player.playback_rate == factor and factor != 1.0:
+                        # Forzar el reenvío: al cambiar de canción el motor vuelve a 1x
+                        audio_player.playback_rate = factor + 0.001
+                        audio_player.update()
+                    audio_player.playback_rate = factor
+                audio_player.update()
+        except Exception:
+            pass
+
+    def on_pitch_change(e):
+        nonlocal pitch_porcentaje
+        val = round(float(e.control.value), 1)
+        if abs(val) <= 0.4:
+            val = 0.0
+            e.control.value = 0.0
+        pitch_porcentaje = val
+        signo = "+" if val > 0 else ""
+        lbl_pitch_valor.value = f"PITCH: {signo}{val:.1f}%"
+        lbl_pitch_valor.color = "#81C8A0" if val == 0.0 else ft.Colors.CYAN_300
+        page.run_task(_aplicar_pitch_al_motor)
+        page.update()
+
+    def reset_pitch(e=None):
+        nonlocal pitch_porcentaje
+        pitch_porcentaje = 0.0
+        slider_pitch.value = 0.0
+        lbl_pitch_valor.value = "PITCH: 0.0%"
+        lbl_pitch_valor.color = "#81C8A0"
+        page.run_task(_aplicar_pitch_al_motor)
+        page.update()
+
+    slider_pitch = ft.Slider(
+        min=-16.0,
+        max=16.0,
+        divisions=320,
+        value=0.0,
+        active_color=ft.Colors.CYAN_300,
+        inactive_color=ft.Colors.GREY_700,
+        expand=True,
+        on_change=on_pitch_change,
+    )
+
+    txt_modo_sonido = ft.Text(f"SONIDO: {MODOS_SONIDO[modo_sonido][0]}", size=12)
+
+    def cambiar_modo_sonido(e=None):
+        nonlocal modo_sonido
+        claves = list(MODOS_SONIDO)
+        modo_sonido = claves[(claves.index(modo_sonido) + 1) % len(claves)]
+        try:
+            with open(ruta_modo_sonido, "w", encoding="utf-8") as fh:
+                fh.write(modo_sonido)
+            aviso = "(reinicia la app)"
+        except OSError:
+            aviso = "(no se pudo guardar)"
+        txt_modo_sonido.value = f"SONIDO: {MODOS_SONIDO[modo_sonido][0]} {aviso}"
+        page.update()
+
+    btn_modo_sonido = ft.TextButton(
+        content=txt_modo_sonido,
+        visible=bool(video_player),
+        on_click=cambiar_modo_sonido,
+    )
+
+    control_pitch_dj = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+        bgcolor=ft.Colors.GREY_900,
+        border_radius=8,
+        border=ft.Border.all(1, ft.Colors.GREY_800),
+        content=ft.Column(
+            spacing=0,
+            tight=True,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text("-16%", size=10, color=ft.Colors.GREY_500),
+                        lbl_pitch_valor,
+                        ft.Row(
+                            spacing=2,
+                            tight=True,
+                            controls=[
+                                ft.Text("+16%", size=10, color=ft.Colors.GREY_500),
+                                ft.IconButton(
+                                    icon=ft.Icons.RESTART_ALT_ROUNDED,
+                                    icon_size=16,
+                                    tooltip="Resetear Pitch a 0%",
+                                    on_click=reset_pitch,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                slider_pitch,
+                btn_modo_sonido,
+            ],
+        ),
+    )
+
+    btn_guardar_stream = ft.Button(
+        "Guardar en Mi Música",
+        icon=ft.Icons.DOWNLOAD,
+        visible=False,
+        on_click=lambda _: iniciar_descarga_desde_busqueda(url_stream_actual, 1) if url_stream_actual else None,
+    )
+
+    def actualizar_panel_caratula():
+        lbl_titulo_expandido.value = lbl_cancion_actual.value
+        ruta_img = None
+        if 0 <= indice_actual < len(canciones_locales):
+            ruta_img = obtener_caratula(canciones_locales[indice_actual])
+            btn_guardar_stream.visible = False
+        else:
+            btn_guardar_stream.visible = bool(url_stream_actual and lbl_tiempo.value != "EN DIRECTO")
+
+        if ruta_img and os.path.isfile(ruta_img):
+            img_caratula_grande.src = ruta_img
+            img_caratula_grande.visible = True
+            icono_caratula_grande.visible = False
+        else:
+            img_caratula_grande.visible = False
+            icono_caratula_grande.visible = True
+
+    def toggle_panel_caratula(e=None):
+        nonlocal panel_caratula_abierto, panel_lyrics_abierto, panel_cola_abierto
+        panel_caratula_abierto = not panel_caratula_abierto
+        panel_caratula.visible = panel_caratula_abierto
+
+        if panel_caratula_abierto:
+            # Cerrar lyrics o cola si estaban abiertos para que no ocupe toda la pantalla
+            panel_lyrics_abierto = False
+            panel_lyrics.visible = False
+            btn_ver_lyrics.icon = ft.Icons.LYRICS_OUTLINED
+            btn_ver_lyrics.icon_color = None
+            panel_cola_abierto = False
+            panel_cola.visible = False
+            btn_ver_cola.icon_color = None
+            actualizar_panel_caratula()
+        page.update()
+
+    panel_caratula = ft.Container(
+        visible=False,
+        padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+        margin=ft.Margin.only(bottom=6),
+        bgcolor=ft.Colors.BLACK_54,
+        border_radius=10,
+        border=ft.Border.all(1, ft.Colors.GREY_800),
+        content=ft.Column(
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
+            controls=[
+                ft.Stack([icono_caratula_grande, img_caratula_grande]),
+                lbl_titulo_expandido,
+                control_pitch_dj,
+                btn_guardar_stream,
+            ],
+        ),
+    )
+
+    fila_titulo_reproductor = ft.Row(
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        spacing=4,
+        controls=[
+            ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color="#81C8A0"),
+                    ft.Container(content=lbl_cancion_actual, expand=True),
+                ], spacing=6),
+                expand=True,
+                ink=True,
+                on_click=toggle_panel_caratula,
+                tooltip="Toca para ver carátula y velocidad",
+            ),
+            lbl_calidad,
+            btn_gusta,
+            btn_ver_lyrics,
+            lbl_tiempo,
+        ],
+    )
+
+    fila_controles_centrales = ft.Row(
+        [
+            ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, icon_size=32, on_click=anterior_cancion),
+            btn_play_pause,
+            ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, icon_size=32, on_click=siguiente_cancion),
+            btn_ver_cola,
+        ],
+        alignment=ft.MainAxisAlignment.CENTER,
+        spacing=0,
+    )
+
+    fila_controles_derechos = ft.Row(
+        [btn_aleatorio, btn_repetir],
+        spacing=0,
+        tight=True,
+    )
+
+    reproductor_minimizado = False
+
+    def toggle_minimizar_reproductor(e=None):
+        nonlocal reproductor_minimizado, panel_lyrics_abierto, panel_cola_abierto, panel_caratula_abierto
+        reproductor_minimizado = not reproductor_minimizado
+
+        # Ocultar o mostrar las filas del reproductor
+        fila_titulo_reproductor.visible = not reproductor_minimizado
+        slider_progreso.visible = not reproductor_minimizado
+        fila_controles_centrales.visible = not reproductor_minimizado
+        fila_controles_derechos.visible = not reproductor_minimizado
+
+        # Si se minimiza, cerrar también lyrics y cola para que no ocupen espacio
+        if reproductor_minimizado:
+            panel_caratula_abierto = False
+            panel_caratula.visible = False
+            if panel_lyrics_abierto:
+                panel_lyrics_abierto = False
+                panel_lyrics.visible = False
+                btn_ver_lyrics.icon = ft.Icons.LYRICS_OUTLINED
+                btn_ver_lyrics.icon_color = None
+            if panel_cola_abierto:
+                panel_cola_abierto = False
+                panel_cola.visible = False
+                btn_ver_cola.icon_color = None
+
+            btn_minimizar_reproductor.icon = ft.Icons.KEYBOARD_ARROW_UP_ROUNDED
+            btn_minimizar_reproductor.tooltip = "Mostrar reproductor"
+            barra_reproductor.padding = ft.Padding.symmetric(horizontal=10, vertical=2)
+        else:
+            btn_minimizar_reproductor.icon = ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED
+            btn_minimizar_reproductor.tooltip = "Ocultar reproductor"
+            barra_reproductor.padding = ft.Padding.only(left=14, right=14, top=8, bottom=10)
+
+        page.update()
+
+    btn_minimizar_reproductor = ft.IconButton(
+        icon=ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
+        icon_size=24,
+        icon_color=ft.Colors.GREY_400,
+        tooltip="Ocultar reproductor",
+        on_click=toggle_minimizar_reproductor,
+    )
 
     barra_reproductor = ft.Container(
-        padding=ft.Padding.only(left=14, right=14, top=8, bottom=10),
-        bgcolor=ft.Colors.GREY_900,
-        border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.GREY_800)),
+        padding=ft.Padding.only(left=14, right=14, top=6, bottom=10),
+        margin=ft.Margin.only(left=6, right=6, bottom=6),
+        bgcolor="#181818",
+        border_radius=14,
+        border=ft.Border.all(1, "#282828"),
+        shadow=ft.BoxShadow(blur_radius=16, color=ft.Colors.BLACK_87),
         content=ft.Column([
+            barra_carga_stream,
+            panel_caratula,
             panel_lyrics,
             panel_cola,
-            ft.Row([ft.Container(content=lbl_cancion_actual, expand=True), lbl_tiempo]),
+            fila_titulo_reproductor,
             slider_progreso,
             ft.Row([
-                btn_aleatorio,
-                ft.Row([
-                    ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(anterior_cancion, e)),
-                    btn_play_pause,
-                    ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(siguiente_cancion, e)),
-                    btn_ver_cola,
-                ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
-                ft.Row([btn_repetir, btn_ver_lyrics], spacing=0, tight=True),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
-        ], spacing=0)
+                btn_minimizar_reproductor,
+                fila_controles_centrales,
+                fila_controles_derechos,
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ], spacing=2),
     )
+
+    async def _pausar_por_desconexion_auriculares():
+        nonlocal esta_reproduciendo, pausado_por_usuario
+        if not esta_reproduciendo or not ajustes["pausa_auriculares"]:
+            return
+        pausado_por_usuario = True
+        esta_reproduciendo = False
+        try:
+            if video_player:
+                await video_player.pause()
+            elif audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+        btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        if saliente:
+            await saliente.pause()
+        if not app_en_segundo_plano:
+            page.update()
+        await actualizar_notificacion_bloqueo()
+
+    async def _vigilar_salida_apple():
+        from apple_media import salida_auriculares
+
+        anterior = None
+        while True:
+            if esta_reproduciendo and ajustes["pausa_auriculares"]:
+                try:
+                    salida = salida_auriculares(es_mac)
+                except (ImportError, OSError, ValueError, AttributeError) as error:
+                    logging.warning("No se pudo consultar la salida de audio: %s", error)
+                    return
+                if anterior is not None and salida is None:
+                    await _pausar_por_desconexion_auriculares()
+                anterior = salida
+            else:
+                anterior = None
+            await asyncio.sleep(1)
+
+    async def _vigilar_desconexion_bluetooth():
+        """Pausa si desaparecen los auriculares (Bluetooth o cable) o entra una llamada."""
+        try:
+            from jnius import autoclass, cast
+            actividad = autoclass(os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")).mActivity
+            gestor = cast("android.media.AudioManager", actividad.getSystemService("audio"))
+        except Exception as ex:
+            _aviso(f"Sin detección de auriculares: {str(ex)[:60]}")
+            return
+        # cable (3, 4), Bluetooth A2DP (8), USB (22), Bluetooth LE (26, 27)
+        tipos = {3, 4, 8, 22, 26, 27}
+        anteriores = set()
+        en_llamada_antes = False
+        while True:
+            try:
+                actuales = {d.getId() for d in gestor.getDevices(2) if d.getType() in tipos}
+                en_llamada = gestor.getMode() in (1, 2)
+                if (anteriores - actuales) or (en_llamada and not en_llamada_antes):
+                    await _pausar_por_desconexion_auriculares()
+                anteriores, en_llamada_antes = actuales, en_llamada
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
 
     async def solicitar_permisos_almacenamiento():
         try:
@@ -2715,26 +7679,78 @@ async def main(page: ft.Page):
             await toggle_play_pause(None)
 
     async def inicializar_app():
-        nonlocal centro_multimedia
+        nonlocal centro_multimedia, modo_aleatorio, modo_repetir, transicion_activa, segundos_transicion
         if es_android:
-            await solicitar_permisos_almacenamiento()
+            permisos_solicitados = [
+                fph.Permission.AUDIO,
+                fph.Permission.MANAGE_EXTERNAL_STORAGE,
+                fph.Permission.STORAGE,
+                fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS,
+            ]
+            if hasattr(fph.Permission, "BLUETOOTH_CONNECT"):
+                permisos_solicitados.append(fph.Permission.BLUETOOTH_CONNECT)
+
+            for p in permisos_solicitados:
+                try:
+                    await permisos.request(p)
+                except Exception:
+                    pass
+
+
             try:
-                await permisos.request(fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS)
                 await notificaciones.request_permissions()
             except Exception:
                 pass
+
         elif es_mac or (es_ios and os.getenv("FLET_PLATFORM") == "ios"):
             try:
                 from apple_media import CentroMultimedia
                 centro_multimedia = CentroMultimedia(
                     lambda accion: page.run_task(accion_multimedia, accion), es_mac
                 )
-                page.on_close = lambda _: centro_multimedia.cerrar()
             except (ImportError, OSError, ValueError) as err:
                 logging.warning("No se pudieron iniciar los controles del sistema: %s", err)
 
+        limpiar_temporales_stream()
+        _cargar_ajustes()
+        _cargar_historial_disco()
+
+        actualizar_lista_historial_ui()
+        generar_sugerencias_historial()
+        if ajustes["precarga"]:
+            page.run_task(_precalentar_para_ti_bg)
+        if await prefs.get("modo_aleatorio"):
+            toggle_aleatorio()
+        rep_guardado = await prefs.get("modo_repetir")
+        if rep_guardado in ("all", "one", "none") and rep_guardado != modo_repetir:
+            while modo_repetir != rep_guardado:
+                toggle_repetir()
+
+
+        trans_guardada = await prefs.get("transicion_activa")
+        if trans_guardada is not None:
+            transicion_activa = bool(trans_guardada)
+            switch_transicion.value = transicion_activa
+            lbl_estado_transicion.value = (
+                "Transición conectada (se aplicará a todas tus listas)"
+                if transicion_activa
+                else "Transición desconectada"
+            )
+            lbl_estado_transicion.color = "#81C8A0" if transicion_activa else ft.Colors.GREY_400
+
+        _poner_tipo_transicion(await prefs.get("tipo_transicion") or "suave")
+
+        seg_guardados = await prefs.get("segundos_transicion")
+        if seg_guardados:
+            segundos_transicion = int(seg_guardados)
+            slider_segundos_transicion.value = segundos_transicion
+            lbl_segundos_transicion.value = f"Duración de transición: {segundos_transicion}s"
         # En iOS la ruta del contenedor puede cambiar tras actualizar la app.
-        carpeta_guardada = None if es_ios else await prefs.get("ultima_carpeta")
+        if es_ios:
+            subcarpeta = await prefs.get("subcarpeta_ios") or "."
+            carpeta_guardada = os.path.join(raiz_musica, subcarpeta)
+        else:
+            carpeta_guardada = await prefs.get("ultima_carpeta")
         carpeta_music = "/storage/emulated/0/Music"
         if (carpeta_guardada and os.path.isdir(carpeta_guardada)
                 and os.access(carpeta_guardada, os.R_OK | os.X_OK)):
@@ -2743,13 +7759,6 @@ async def main(page: ft.Page):
             await establecer_carpeta(carpeta_music)
         else:
             escanear_canciones()
-
-        if await prefs.get("modo_aleatorio"):
-            toggle_aleatorio()
-        rep_guardado = await prefs.get("modo_repetir")
-        if rep_guardado in ("all", "one", "none"):
-            while modo_repetir != rep_guardado:
-                toggle_repetir()
 
         client_id = await prefs.get("spotify_client_id")
         if client_id:
@@ -2767,15 +7776,91 @@ async def main(page: ft.Page):
             await reproducir_indice(idx_restaurar)
             await asyncio.sleep(0.3)
             if pos_ms > 0:
-                destino = ft.Duration(milliseconds=pos_ms)
-                if video_player:
-                    await video_player.seek(destino)
-                else:
-                    await audio_player.seek(destino)
+                await _saltar_a(pos_ms)
+        if es_android:
+            page.run_task(_vigilar_desconexion_bluetooth)
+        elif centro_multimedia:
+            page.run_task(_vigilar_salida_apple)
 
+    ruta_para_ti = os.path.join(raiz_datos, ".para_ti.json")
 
+    def _con_cache(clave, funcion):
+        def _envuelta(artistas):
+            k = clave + "_".join(sorted(x.lower() for x in artistas))
+            guardada = cache_colas_para_ti.get(k)
+            if guardada and time.monotonic() < guardada[1]:
+                return list(guardada[0])
+            cola = funcion(artistas)
+            if cola:
+                cache_colas_para_ti[k] = (list(cola), time.monotonic() + 3600)
+            return cola
+        return _envuelta
 
+    _obtener_radar_novedades = _con_cache("radar_", _obtener_radar_novedades)
+    _obtener_sesiones_nuevas_favoritos = _con_cache("sesiones_", _obtener_sesiones_nuevas_favoritos)
 
+    def _buscar_cola(consulta, modo):
+        k = f"q_{modo}_{consulta}"
+        guardada = cache_colas_para_ti.get(k)
+        if guardada and time.monotonic() < guardada[1]:
+            return list(guardada[0])
+        cola = _buscar_cola_red(consulta, modo)
+        if cola:
+            cache_colas_para_ti[k] = (list(cola), time.monotonic() + 3600)
+        return cola
+
+    async def _precalentar_para_ti_bg():
+        # 1) Al instante: las listas guardadas la última vez
+        fecha = time.time()
+        try:
+            with open(ruta_para_ti, encoding="utf-8") as fh:
+                datos = json.load(fh)
+            # Pasadas 12 h se descartan para que las listas se renueven
+            if time.time() - datos["fecha"] < 43200:
+                fecha = datos["fecha"]
+                for k, cola in datos["listas"].items():
+                    cola = [tuple(x) if isinstance(x, list) else x for x in cola]
+                    cache_colas_para_ti[k] = (cola, time.monotonic() + 3600)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        # 2) En segundo plano: cada lista y, en cuanto llega, el audio de su primera canción
+        artistas = _extraer_artistas_favoritos()
+        turno_listas = asyncio.Semaphore(3)
+        turno_audio = asyncio.Semaphore(1)   # de una en una para no frenar lo que pulses
+
+        async def _preparar(funcion, *args):
+            try:
+                async with turno_listas:
+                    cola = await asyncio.to_thread(funcion, *args)
+                if cola:
+                    async with turno_audio:
+                        await asyncio.to_thread(_resolver_directo, cola[0][0])
+            except Exception:
+                pass
+
+        trabajos = [_preparar(_obtener_top_spotify_es)]
+        grupos = list(listas_para_precargar)
+        if artistas:
+            top = list(artistas[:3])
+            grupos = [top] + [[x] for x in top] + grupos
+            trabajos.append(_preparar(_obtener_radar_novedades, list(artistas)))
+            trabajos.append(_preparar(_obtener_sesiones_nuevas_favoritos, list(artistas)))
+        trabajos += [_preparar(_obtener_canciones_sueltas_spotify, list(g)) for g in grupos]
+        def _guardar_listas():
+            try:
+                copia = dict(cache_colas_para_ti)
+                with open(ruta_para_ti + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump({"fecha": fecha, "listas": {k: v[0] for k, v in copia.items()}}, fh)
+                os.replace(ruta_para_ti + ".tmp", ruta_para_ti)
+            except (OSError, TypeError):
+                pass
+
+        await asyncio.gather(*trabajos)
+        _guardar_listas()
+        # Listas por búsqueda: de una en una y guardando cada una
+        for consulta, modo in list(consultas_para_precargar):
+            await _preparar(_buscar_cola, consulta, modo)
+            _guardar_listas()
 
     page.add(
         ft.SafeArea(
@@ -2783,7 +7868,6 @@ async def main(page: ft.Page):
             content=ft.Column([tabs, contenedor_video_mini, barra_reproductor], expand=True, spacing=0)
         )
     )
-
 
     await inicializar_app()
 

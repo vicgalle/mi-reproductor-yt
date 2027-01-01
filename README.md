@@ -2,7 +2,16 @@
 
 Reproductor de música para Android, iOS y macOS. Puedes escuchar tu biblioteca, buscar en YouTube o Spotify y sintonizar emisoras en directo.
 
-## Capturas de macOS
+## Novedades en macOS e iOS
+
+Esta versión incorpora los cambios de [main del proyecto original hasta c666dcc](https://github.com/aRedondoH/mi-reproductor-yt/commit/c666dcc8153ef03a6092cfdb9a827b81219df8a6).
+
+- **Para ti** prepara recomendaciones a partir del historial. Con la precarga activa, la app puede consultar nombres de artistas y canciones en Deezer, iTunes y YouTube al arrancar. Puedes desactivar la precarga en **Opciones** y borrar las reproducciones desde **Historial**.
+- **Mi Música** permite navegar por subcarpetas, filtrar y ordenar pistas, marcar favoritas y crear listas. Toca el título en el reproductor para ver la carátula y ajustar la velocidad.
+- **Coche** ofrece controles grandes. Puedes configurarlo como pantalla inicial en **Opciones**.
+- En **Opciones**, activa el fundido entre canciones y elige una duración de 2 a 20 segundos. Para pistas locales, **Mezcla DJ** usa AVFAudio para analizar el ritmo. Si no puede sincronizarlo, aplica un fundido suave.
+
+## Capturas de macOS de la versión anterior
 
 ![AR Player en macOS reproduciendo «Horizonte de sal» desde una biblioteca de muestra con seis pistas](.github/screenshots/macos-biblioteca.png)
 
@@ -29,7 +38,7 @@ Para probar los cambios de este fork en Android, abre una ejecución de **Action
 ## Biblioteca, cola y radio
 
 - Pulsa el icono de cola junto a los controles de reproducción para ver las pistas y saltar a una de ellas. Puedes activar el orden aleatorio o alternar entre repetir toda la lista, repetir una pista y desactivar la repetición.
-- En **Radio** aparecen emisoras españolas. Escribe el nombre de una emisora para buscar también en otros países. Pulsa una emisora para escucharla en directo. [Directorio Radio Browser](https://www.radio-browser.info/)
+- En **Radio** puedes elegir país y categoría, buscar emisoras por nombre y guardar favoritas con la estrella. Los controles de pista recorren tus emisoras favoritas. También hay un temporizador y un botón para grabar las emisiones compatibles. [Directorio Radio Browser](https://www.radio-browser.info/)
 - Pulsa **Identificar canción** para leer el título que emite la estación. Si falta, AR Player envía unos segundos de la propia emisión a AudD. Puedes configurar tu token con el botón de la llave. Una vez identificada la canción, puedes buscarla en YouTube. [AudD](https://audd.io/)
 
 ## Conectar Spotify
@@ -55,7 +64,7 @@ uv pip install -r pyproject.toml 'flet[cli,desktop]==1.1.4'
 python main.py
 ```
 
-Las pruebas abren el reproductor de macOS, restauran una pista, comprueban los controles y la cola, y reproducen una emisora servida en el propio Mac. También prueban el retorno local de OAuth y la renovación de Spotify con respuestas simuladas.
+Las pruebas abren el reproductor de macOS con una biblioteca temporal, comprueban la restauración y el fundido entre pistas y reproducen una emisora local. También simulan el selector de archivos de iOS y las respuestas de YouTube y Spotify.
 
 ```sh
 python -m unittest discover -s tests
@@ -78,11 +87,11 @@ open "build/macos/AR Player.app"
 
 ## iPhone y iPad
 
-La integración se ha probado en macOS. La ejecución en iPhone y iPad queda pendiente de validación.
+Se ha comprobado la compilación del archivo de Xcode sin firma. La ejecución en iPhone y iPad queda pendiente de validación.
 
-En **Mi Música**, pulsa **Importar música** para copiar archivos de audio a la biblioteca. También puedes añadir archivos desde **Archivos → En mi iPhone/iPad → AR Player → Música** y pulsar **Actualizar**. Las descargas se guardan en esa misma carpeta.
+En **Mi Música**, pulsa **Importar música** para copiar archivos de audio a la biblioteca. También puedes añadir archivos desde **Archivos → En mi iPhone/iPad → AR Player → Música** y pulsar **Actualizar**. Las descargas se guardan en la subcarpeta activa. Si importas un archivo con un nombre que ya existe, se conserva la copia anterior.
 
-Para compilar para un dispositivo, usa el entorno anterior en un Mac con Xcode y CocoaPods. El comando siguiente genera un archivo de Xcode en `build/ipa/`.
+Para compilar para un dispositivo, usa el entorno anterior en un Mac con Xcode y CocoaPods. El comando siguiente genera el archivo de Xcode `build/ipa/ar-player.xcarchive` sin firma.
 
 ```sh
 flet build ipa --yes

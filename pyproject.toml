@@ -1,7 +1,7 @@
 [project]
-name = "descargador-reproductor"
+name = "ar-player"
 version = "1.0.0"
-description = "Descargador y reproductor local"
+description = "AR Player - Descargador y reproductor local"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.1.4,<1.2",
@@ -19,10 +19,13 @@ dependencies = [
 ]
 
 [tool.flet]
+org = "com.arh"
+company = "ARH"
+copyright = "Copyright (C) 2026 by ARH"
 product = "AR Player"
 
 [tool.flet.app]
-exclude = ["descargas", "dist", "scripts", "tests"]
+exclude = [".ruff_cache", "creadorLogo.py", "descargas", "dist", "scripts", "tests"]
 
 [tool.flet.ios]
 bundle_id = "io.github.aredondoh.arplayer"
@@ -35,7 +38,9 @@ LSSupportsOpeningDocumentsInPlace = true
 [tool.flet.macos]
 bundle_id = "io.github.aredondoh.arplayer"
 
-# Permisos necesarios para Android (Internet, Almacenamiento, Audio y Notificaciones)
+[tool.flet.android]
+dependencies = ["pyjnius"]
+
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
 "android.permission.POST_NOTIFICATIONS" = true
@@ -48,5 +53,7 @@ bundle_id = "io.github.aredondoh.arplayer"
 "android.permission.MANAGE_EXTERNAL_STORAGE" = true
 "android.permission.VIBRATE" = true
 "android.permission.RECEIVE_BOOT_COMPLETED" = true
-
-
+"android.permission.BLUETOOTH" = true
+"android.permission.BLUETOOTH_CONNECT" = true
+"android.permission.MODIFY_AUDIO_SETTINGS" = true
+"android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" = true

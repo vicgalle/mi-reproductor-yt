@@ -64,21 +64,27 @@ class ReproduccionMacOSTest(unittest.TestCase):
                 async def remove(self, clave):
                     datos.pop(clave, None)
 
+            soporte = Path(carpeta, ".soporte")
+            datos_app = soporte / "AR Player"
+            datos_app.mkdir(parents=True)
+            (datos_app / "ajustes_ar.json").write_text(json.dumps({"precarga": False}))
+
             async def comprobar(page):
-                with patch.object(ft, "SharedPreferences", Preferencias):
+                with (patch.object(ft, "SharedPreferences", Preferencias),
+                      patch.object(ft.StoragePaths, "get_application_support_directory", return_value=str(soporte))):
                     await main(page)
                 tabs, mini, barra = page.controls[0].content.controls
-                video = mini.content.controls[1].content
-                _, cola, fila_titulo, progreso, controles = barra.content.controls
-                titulo = fila_titulo.controls[0].content
+                capas = mini.content.controls[1].content.controls
+                video = capas[0].content
+                _, _, _, cola, fila_titulo, progreso, controles = barra.content.controls
+                titulo = fila_titulo.controls[0].content.controls[1].content
                 anterior, pausa, siguiente, ver_cola = controles.controls[1].controls
 
-                self.assertEqual(tabs.length, 5)
+                self.assertEqual(tabs.length, 9)
                 ver_cola.on_click(None)
                 self.assertTrue(cola.visible)
                 self.assertEqual([fila.title.value for fila in cola.content.controls], ["1. Niño #1", "2. Pista 2"])
-                aleatorio = controles.controls[0]
-                repetir = controles.controls[2].controls[0]
+                aleatorio, repetir = controles.controls[2].controls
                 aleatorio.on_click(None)
                 self.assertEqual(aleatorio.tooltip, "Aleatorio: Activado")
                 aleatorio.on_click(None)
@@ -101,28 +107,66 @@ class ReproduccionMacOSTest(unittest.TestCase):
                 while titulo.value != "Pista 2":
                     await asyncio.sleep(0.1)
 
+                while not await video.is_playing():
+                    await asyncio.sleep(0.05)
+
                 radio = tabs.content.controls[1].controls[3]
                 catalogo = [{"name": "Radio de prueba", "url_resolved": url_radio}]
                 with patch("main.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(catalogo).encode())):
                     tabs.selected_index = 3
                     await tabs.on_change(None)
-                emisora = radio.controls[1].controls[0]
-                self.assertEqual(emisora.title.value, "Radio de prueba")
-                await emisora.on_click(None)
-                self.assertTrue(await video.is_playing())
+                emisora = radio.controls[-1].controls[0]
+                self.assertEqual(emisora.content.controls[1].value, "Radio de prueba")
+                await asyncio.wrap_future(emisora.on_click(None))
+                self.assertEqual(titulo.value, "📻 Radio de prueba")
                 self.assertTrue(progreso.disabled)
+                for _ in range(40):
+                    if await video.is_playing():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(await video.is_playing(), video.playlist)
                 self.assertEqual(cola.content.controls[0].value, "En directo · Radio de prueba")
                 await pausa.on_click(None)
                 self.assertFalse(await video.is_playing())
                 await siguiente.on_click(None)
                 self.assertEqual(titulo.value, "📻 Radio de prueba")
-                biblioteca = tabs.content.controls[1].controls[0]
-                await biblioteca.content.controls[-1].controls[0].on_click(None)
+                biblioteca = tabs.content.controls[1].controls[1]
+                await asyncio.wrap_future(biblioteca.content.controls[-1].controls[0].content.on_click(None))
                 self.assertFalse(progreso.disabled)
                 self.assertEqual(titulo.value, "Niño #1")
                 self.assertEqual(cola.content.controls[0].title.value, "1. Niño #1")
 
-                cuenta = tabs.content.controls[1].controls[4].content
+                estrella = emisora.content.controls[0].content.controls[2]
+                estrella.on_click(None)
+                favoritas = json.loads((datos_app / ".radios_favoritas.json").read_text())
+                self.assertEqual(favoritas[url_radio]["name"], "Radio de prueba")
+                historial = tabs.content.controls[1].controls[6].controls[-1]
+                self.assertIn("📻 Radio de prueba", [fila.title.value for fila in historial.controls])
+
+                # Al hacer el fundido las dos pistas deben sonar a la vez y luego
+                # el primer reproductor debe quedar pausado.
+                opciones = tabs.content.controls[1].controls[8].content
+                transicion = opciones.controls[0].content.controls
+                activar = transicion[0].controls[-1]
+                segundos = transicion[-1]
+                segundos.value = 2
+                segundos.on_change(SimpleNamespace(control=segundos))
+                activar.value = True
+                activar.on_change(SimpleNamespace(control=activar))
+                progreso.value = 9100
+                await progreso.on_change_end(SimpleNamespace(control=progreso))
+                entrante = capas[1].content
+                while not await entrante.is_playing():
+                    await asyncio.sleep(0.05)
+                self.assertTrue(await video.is_playing())
+                self.assertEqual(titulo.value, "Pista 2")
+                while entrante.volume < 100 or await video.is_playing():
+                    await asyncio.sleep(0.1)
+                video = entrante
+                activar.value = False
+                activar.on_change(SimpleNamespace(control=activar))
+
+                cuenta = tabs.content.controls[1].controls[5].content
                 _, campo, botones, retorno, estado, _, listas = cuenta.controls
                 conectar, _, desconectar, _ = botones.controls
                 campo.value = "a" * 32
@@ -145,20 +189,20 @@ class ReproduccionMacOSTest(unittest.TestCase):
                       patch("main.fss.SecureStorage.set", new_callable=AsyncMock) as guardar,
                       patch("main.fss.SecureStorage.remove", new_callable=AsyncMock) as borrar,
                       patch("main.yt_dlp.YoutubeDL") as extractor):
-                    extractor.return_value.__enter__.return_value.extract_info.return_value = {
+                    extractor.return_value.extract_info.return_value = {
                         "entries": [{"url": url_radio, "title": "Artista - Canción"}]
                     }
                     await conectar.on_click(None)
                     self.assertEqual(datos["spotify_client_id"], campo.value)
                     guardar.assert_awaited_once_with(f"arplayer.spotify.{campo.value}", "refresco")
                     self.assertEqual(estado.value, "Mis listas de Spotify (1)")
-                    await listas.controls[0].on_click(None)
+                    await asyncio.wrap_future(listas.controls[0].on_click(None))
                     self.assertEqual(titulo.value, "Artista - Canción")
                     self.assertTrue(await video.is_playing())
                     self.assertEqual(cola.content.controls[0].title.value, "1. Artista - Canción")
                     self.assertEqual(paginas.await_args_list[-1].args, ("/playlists/p1/items",))
 
-                    buscar = tabs.content.controls[1].controls[1].content
+                    buscar = tabs.content.controls[1].controls[2].content
                     selector, texto, boton = buscar.controls[0].controls
                     selector.on_click(None)
                     texto.value = "Canción"
@@ -173,9 +217,33 @@ class ReproduccionMacOSTest(unittest.TestCase):
                     self.assertNotIn("spotify_client_id", datos)
                     self.assertEqual(listas.controls, [])
 
+                    # Buscar otra lista no debe cambiar la cola que ya está sonando.
+                    selector.on_click(None)
+                    texto.value = "Lista de prueba"
+                    extraer = extractor.return_value.__enter__.return_value.extract_info
+                    extraer.side_effect = [
+                        {"entries": [{"id": "PL1", "title": "Lista de prueba", "_type": "playlist"}]},
+                        {"entries": []},
+                        {"entries": [
+                            {"id": "a", "title": "Primera"},
+                            {"id": "b", "title": "[Private video]"},
+                            {"id": "c", "title": "Última"},
+                        ]},
+                    ]
+                    boton.on_click(None)
+                    while not buscar.controls[-1].controls:
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(cola.content.controls[0].title.value, "1. Artista - Canción")
+                    extractor.return_value.extract_info.return_value = {"url": url_radio, "title": "Primera"}
+                    await asyncio.wrap_future(buscar.controls[-1].controls[0].on_click(None))
+                    self.assertEqual(titulo.value, "Primera")
+                    self.assertEqual([fila.title.value for fila in cola.content.controls],
+                                     ["1. Primera", "2. Última"])
+                    self.assertTrue(await video.is_playing())
+
             async def sesion(page):
                 try:
-                    await asyncio.wait_for(comprobar(page), 30)
+                    await asyncio.wait_for(comprobar(page), 45)
                 except Exception as error:
                     resultado.set_exception(error)
                 else:
