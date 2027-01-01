@@ -49,10 +49,8 @@ jobs:
           }
           EOF
 
-      - name: Instalar Flet y dependencias
-        run: |
-          pip install --upgrade pip
-          pip install --upgrade flet flet-audio flet-video flet-permission-handler flet-notifications yt-dlp mutagen certifi
+      - name: Instalar Flet
+        run: python -m pip install 'flet[cli]==1.1.4'
 
       - name: Compilar APK
         timeout-minutes: 45
