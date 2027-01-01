@@ -11,13 +11,17 @@ Esta versión incorpora los cambios de [main del proyecto original hasta c666dcc
 - **Coche** ofrece controles grandes. Puedes configurarlo como pantalla inicial en **Opciones**.
 - En **Opciones**, activa el fundido entre canciones y elige una duración de 2 a 20 segundos. Para pistas locales, **Mezcla DJ** usa AVFAudio para analizar el ritmo. Si no puede sincronizarlo, aplica un fundido suave.
 
-## Capturas de macOS de la versión anterior
+## Capturas de macOS
 
-![AR Player en macOS reproduciendo «Horizonte de sal» desde una biblioteca de muestra con seis pistas](.github/screenshots/macos-biblioteca.png)
+Las capturas muestran AR Player con música y emisoras de ejemplo. Pulsa una imagen para ampliarla.
 
-| Cola de reproducción | Radio en directo |
-| --- | --- |
-| [![Cola abierta con la pista actual resaltada](.github/screenshots/macos-cola.png)](.github/screenshots/macos-cola.png) | [![RNE Radio 3 sonando en directo con los resultados de la búsqueda de emisoras](.github/screenshots/macos-radio.png)](.github/screenshots/macos-radio.png) |
+| Para ti | Mi Música |
+| :---: | :---: |
+| [![Recomendaciones, mezclas y creación de una sesión a medida](.github/screenshots/macos-para-ti.png)](.github/screenshots/macos-para-ti.png) | [![Biblioteca con carátulas y «Horizonte de sal» en reproducción](.github/screenshots/macos-biblioteca.png)](.github/screenshots/macos-biblioteca.png) |
+| **Cola de reproducción** | **Radio** |
+| [![Cola con la pista actual resaltada y la duración de cada canción](.github/screenshots/macos-cola.png)](.github/screenshots/macos-cola.png) | [![Radio Coral en reproducción y emisoras favoritas marcadas con estrellas](.github/screenshots/macos-radio.png)](.github/screenshots/macos-radio.png) |
+| **Modo coche** | **Opciones** |
+| [![Carátula ampliada y controles de reproducción y volumen del modo coche](.github/screenshots/macos-coche.png)](.github/screenshots/macos-coche.png) | [![Mezcla DJ activada con una transición de ocho segundos](.github/screenshots/macos-opciones.png)](.github/screenshots/macos-opciones.png) |
 
 ---
 
